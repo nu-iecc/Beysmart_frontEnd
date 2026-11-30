@@ -33,6 +33,26 @@ export function buildAuthStart(input: {
   );
 }
 
+export function buildGuestAuthStart(input: {
+  lockId: Uint8Array;
+  guestId: Uint8Array;
+  keyVersion: number;
+  nonceApp: Uint8Array;
+  counter: bigint;
+  receiptMode: number;
+}): Uint8Array {
+  return concat(
+    new Uint8Array([0x02, 0x01, 0x01]),
+    input.lockId,
+    input.guestId,
+    writeU32(input.keyVersion),
+    input.nonceApp,
+    new Uint8Array([0x01, 0x02]),
+    writeU64(input.counter),
+    new Uint8Array([input.receiptMode])
+  );
+}
+
 export function buildAppProof(contextId: Uint8Array, appProof: Uint8Array): Uint8Array {
   return concat(new Uint8Array([0x02, 0x03]), contextId, appProof);
 }

@@ -25,6 +25,10 @@ import { getConnectedDevice, isBluetoothEnabled } from '@/src/ble/bluetoothmanag
 import { AttemptEvent, commandErrorKind, reduceAttempt } from '@/src/ble/shield/attemptLog';
 import { ShieldIdentityError } from '@/src/ble/shield/errors';
 import { loadDeviceBinding } from '@/src/ble/shield/store';
+import { hexToBytes } from '@/src/ble/shield/bytes';
+import { guestProcessLabel, GuestPhoneKind } from '@/src/guest/schedule';
+import { fillGuestSparesForDevice } from '@/src/guest/live';
+import { fetchGuestCredential } from '@/src/guest/remote';
 import apiClient from '@/utils/api';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useIsFocused } from '@react-navigation/native';
@@ -68,6 +72,13 @@ function verifiedRoleKey(userId: string, deviceId: string): string {
   return `verified-lock-role-v1:${encodeURIComponent(BASE_URL)}:${encodeURIComponent(userId)}:${encodeURIComponent(deviceId)}`;
 }
 
+function passedLockRole(value: unknown): 'owner' | 'guest' | undefined {
+  const role = Array.isArray(value) ? value[0] : value;
+  if (role === 'guest') return 'guest';
+  if (role === 'owner' || role === 'super_admin') return 'owner';
+  return undefined;
+}
+
 async function currentUserId(): Promise<string | null> {
   try {
     const raw = await AsyncStorage.getItem('userData');
@@ -99,6 +110,18 @@ function registeredLockMessage(error: unknown): string {
   return 'Could not find the registered lock. Make sure it is powered on and nearby.';
 }
 
+function guestStatusHint(kind: GuestPhoneKind, connected: boolean, process: number | null, failure: string, checked: boolean, checking: boolean): string {
+  if (!checked) return 'Checking guest access…';
+  if (connected && (checking || process === 0x04)) return 'The lock is still unlocking.';
+  if (failure) return failure;
+  if (process !== null && process !== 0x04) return guestProcessLabel(process);
+  if (kind === 'ready') return connected ? 'Hold to unlock.' : 'Tap the lock to connect via Bluetooth.';
+  if (kind === 'pending' || kind === 'confirmed') return 'The owner revoked this access. This phone will not connect or unlock.';
+  if (kind === 'scheduled') return 'Your access has not started yet.';
+  if (kind === 'expired') return 'This access window has ended.';
+  return 'No guest key is assigned to you for this lock.';
+}
+
 function lockedFromPosition(position: number | null): boolean | null {
   if (position === LockPosition.CLOSED_LOCKED_POSITION || position === LockPosition.JAMMED_LOCKED_POSITION) return true;
   if (position === LockPosition.CLOSED_UNLOCKED_POSITION || position === LockPosition.JAMMED_UNLOCKED_POSITION) return false;
@@ -118,8 +141,24 @@ const LockControlScreen: React.FC = () => {
   const homeName = params.homeName as string;
   const deviceId = params.deviceId as string;
   const bleDeviceId = params.bleDeviceId as string; // Cached locator, not the lock identity
+  const navigationRole = passedLockRole(params.role);
   const [role, setRole] = useState<'owner' | 'guest' | null>(null);
   const roleRef = useRef<'owner' | 'guest' | null>(null);
+  const [guestKind, setGuestKind] = useState<GuestPhoneKind>('missing');
+  const [guestChecked, setGuestChecked] = useState(false);
+  const [guestCredentialAttempt, setGuestCredentialAttempt] = useState(0);
+  const [guestProcess, setGuestProcess] = useState<number | null>(null);
+  const [guestFailure, setGuestFailure] = useState('');
+  const guestCredentialRef = useRef<{
+    lockIdHex: string;
+    guestIdHex: string;
+    keyVersion: number;
+    key: Uint8Array;
+    endsAt: number;
+  } | null>(null);
+  const guestKindRef = useRef<GuestPhoneKind>('missing');
+  const guestFollowRef = useRef(false);
+  const guestFollowGenerationRef = useRef(0);
   const [roleError, setRoleError] = useState('');
   const [roleRetry, setRoleRetry] = useState(0);
   const [offlineOwner, setOfflineOwner] = useState(false);
@@ -335,10 +374,14 @@ const LockControlScreen: React.FC = () => {
         const sameUser = userId !== null && await currentUserId() === userId;
         if (!isCurrent()) return;
         if (response.status === 403) throw new Error('Access denied');
-        if (!serverRole) throw new Error('Missing access role');
+        const resolvedRole = serverRole ?? navigationRole;
+        if (!resolvedRole) throw new Error('Missing access role');
+        if (!serverRole) {
+          console.log(`Using the ${resolvedRole} role passed from the previous screen. The device response has no access role.`);
+        }
         if (userId && !sameUser) throw new Error('Account changed while checking access');
-        roleRef.current = serverRole;
-        setRole(serverRole);
+        roleRef.current = resolvedRole;
+        setRole(resolvedRole);
         if (!bleDeviceId) deviceBleIdRef.current = response.data?.ble_device_id || null;
       } catch (error) {
         const status = isAxiosError(error) ? error.response?.status : undefined;
@@ -397,7 +440,7 @@ const LockControlScreen: React.FC = () => {
     };
     void fetchDetail();
     return () => { active = false; roleRef.current = null; };
-  }, [isFocused, deviceId, bleDeviceId, roleRetry]);
+  }, [isFocused, deviceId, bleDeviceId, navigationRole, roleRetry]);
 
   const openRegisteredLock = useCallback(async (isCurrent: () => boolean) => {
     // A connection left by another screen is not proof that it is this lock.
@@ -491,6 +534,20 @@ const LockControlScreen: React.FC = () => {
         return false;
       }
       if (!smartLockService.isConnected() || getConnectedDevice() !== ownedDeviceRef.current) throw new Error('Connection lost during authentication.');
+      if (typeof deviceId === 'string' && deviceId.trim()) {
+        try {
+          await fillGuestSparesForDevice(deviceId);
+        } catch (spareError) {
+          console.log(`👤 Guest access: spare keys were not stored. ${spareError instanceof Error ? spareError.message : 'unknown error'}`);
+        }
+      }
+      if (!isCurrent()) {
+        const ownedDevice = ownedDeviceRef.current;
+        if (ownedDevice && getConnectedDevice() === ownedDevice) await smartLockService.disconnect();
+        if (ownedDeviceRef.current === ownedDevice) ownedDeviceRef.current = null;
+        return false;
+      }
+      if (!smartLockService.isConnected() || getConnectedDevice() !== ownedDeviceRef.current) throw new Error('Connection lost during authentication.');
       verifiedConnectionRef.current = true;
       setIsConnected(true);
       return true;
@@ -509,7 +566,164 @@ const LockControlScreen: React.FC = () => {
       if (isMountedGlobal.current && focusedRef.current) setIsConnecting(false);
       finishWork();
     }
-  }, [openRegisteredLock]);
+  }, [deviceId, openRegisteredLock]);
+
+  const connectGuest = useCallback(async (showError = true): Promise<boolean> => {
+    const credential = guestCredentialRef.current;
+    if (roleRef.current !== 'guest' || !credential || connectingRef.current || disconnectingRef.current || !isMountedGlobal.current || !focusedRef.current) return false;
+    const generation = focusGenerationRef.current;
+    const isCurrent = () => isMountedGlobal.current && focusedRef.current &&
+      focusGenerationRef.current === generation && roleRef.current === 'guest' && !intentionalDisconnectRef.current;
+    if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    retryTimerRef.current = null;
+    connectingRef.current = true;
+    connectingGenerationRef.current = generation;
+    intentionalDisconnectRef.current = false;
+    verifiedConnectionRef.current = false;
+    ownedDeviceRef.current = null;
+    setIsConnecting(true);
+    setGuestFailure('');
+    setGuestProcess(null);
+    const previousWork = screenConnectionWork;
+    let finishWork: () => void = () => {};
+    screenConnectionWork = new Promise<void>((resolve) => { finishWork = resolve; });
+    try {
+      await previousWork;
+      if (!isCurrent()) return false;
+      if (!await isBluetoothEnabled()) {
+        if (isCurrent()) setShowBluetoothModal(true);
+        return false;
+      }
+      await smartLockService.connectGuestLock(credential.lockIdHex);
+      if (!isCurrent()) {
+        await smartLockService.disconnect();
+        return false;
+      }
+      const device = getConnectedDevice();
+      if (!device || !smartLockService.isConnected()) throw new Error('Connection lost while identifying the lock.');
+      ownedDeviceRef.current = device;
+      verifiedConnectionRef.current = true;
+      setIsConnected(true);
+      setIsLoadingState(false);
+      return true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Could not find the invited lock.';
+      console.log(`👤 Guest access: connect stopped. ${message}`);
+      if (isCurrent()) {
+        verifiedConnectionRef.current = false;
+        ownedDeviceRef.current = null;
+        setIsConnected(false);
+        setGuestFailure(message);
+        if (showError) Alert.alert('Connection Error', message, [{ text: 'OK' }]);
+      }
+      return false;
+    } finally {
+      connectingRef.current = false;
+      connectingGenerationRef.current = null;
+      if (isMountedGlobal.current && focusedRef.current) setIsConnecting(false);
+      finishWork();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isFocused || !guestChecked || role !== 'guest') return;
+    if (guestKind !== 'ready') return;
+    const generation = focusGenerationRef.current;
+    let active = true;
+    const restore = async () => {
+      await screenConnectionWork;
+      if (!active || !isMountedGlobal.current || !focusedRef.current ||
+          focusGenerationRef.current !== generation || roleRef.current !== 'guest' || intentionalDisconnectRef.current) return;
+      if (verifiedConnectionRef.current && ownedDeviceRef.current &&
+          getConnectedDevice() === ownedDeviceRef.current && smartLockService.isConnected()) {
+        setIsConnected(true);
+        setIsLoadingState(false);
+        return;
+      }
+      void connectGuest();
+    };
+    void restore();
+    return () => { active = false; };
+  }, [isFocused, guestChecked, guestKind, role, connectGuest]);
+
+  useEffect(() => {
+    if (!isFocused || role !== 'guest') return;
+    let active = true;
+    const retry = (attempt: number) => {
+      if (!active || !focusedRef.current || intentionalDisconnectRef.current || attempt > 5) return;
+      if (guestKindRef.current !== 'ready') return;
+      retryTimerRef.current = setTimeout(async () => {
+        if (!active || !focusedRef.current || intentionalDisconnectRef.current || verifiedConnectionRef.current) return;
+        const connected = await connectGuest(attempt === 5);
+        if (!connected && active && focusedRef.current && !intentionalDisconnectRef.current) retry(attempt + 1);
+      }, 3000);
+    };
+    const onDisconnected = () => {
+      if (!active || !focusedRef.current || !verifiedConnectionRef.current || smartLockService.isConnected()) return;
+      verifiedConnectionRef.current = false;
+      ownedDeviceRef.current = null;
+      setIsConnected(false);
+      setGuestProcess(null);
+      if (!intentionalDisconnectRef.current) retry(1);
+    };
+    const unsubDisconnected = smartLockService.on('disconnected', onDisconnected);
+    const unsubError = smartLockService.on('error', onDisconnected);
+    return () => {
+      active = false;
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+      unsubDisconnected();
+      unsubError();
+    };
+  }, [isFocused, role, connectGuest]);
+
+  useEffect(() => {
+    if (!isFocused || role !== 'guest' || !isConnected) return;
+    if (guestKind !== 'ready') return;
+    let active = true;
+    const follow = async () => {
+      if (guestFollowRef.current) return;
+      const generation = guestFollowGenerationRef.current + 1;
+      guestFollowGenerationRef.current = generation;
+      guestFollowRef.current = true;
+      try {
+        const credential = guestCredentialRef.current;
+        if (!credential || !await smartLockService.guestFollowupPending(credential.guestIdHex)) return;
+        if (!active || generation !== guestFollowGenerationRef.current || !focusedRef.current || !smartLockService.isConnected()) return;
+        setOperationAction('unlock');
+        setIsTransitioning(true);
+        setGuestFailure('');
+        let process: number | null = 0x04;
+        while (active && process === 0x04 && focusedRef.current && smartLockService.isConnected()) {
+          const current = guestCredentialRef.current;
+          if (!current || !await smartLockService.guestFollowupPending(current.guestIdHex)) break;
+          process = await smartLockService.guestUnlock({
+            lockIdHex: current.lockIdHex,
+            guestIdHex: current.guestIdHex,
+            guestKey: current.key,
+            keyVersion: current.keyVersion,
+          });
+          if (!active || !isMountedGlobal.current) return;
+          setGuestFailure('');
+          setGuestProcess(process);
+          if (process === 0x02) {
+            setIsLocked(false);
+            isLockedRef.current = false;
+          }
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Unlock did not finish.';
+        console.log(`👤 Guest access: status check stopped. ${message}`);
+        if (active && isMountedGlobal.current) setGuestFailure(message);
+      } finally {
+        if (guestFollowGenerationRef.current === generation) {
+          guestFollowRef.current = false;
+          if (isMountedGlobal.current) setIsTransitioning(false);
+        }
+      }
+    };
+    void follow();
+    return () => { active = false; };
+  }, [isFocused, role, isConnected, guestKind]);
 
   useLayoutEffect(() => {
     if (!isFocused) return;
@@ -578,6 +792,97 @@ const LockControlScreen: React.FC = () => {
     void restoreConnection();
     return () => { active = false; };
   }, [isFocused, isBleIdLoaded, role, connectRegisteredLock]);
+
+  useEffect(() => {
+    if (!isFocused || role !== 'guest' || typeof deviceId !== 'string' || !deviceId) {
+      guestCredentialRef.current = null;
+      guestKindRef.current = 'missing';
+      return;
+    }
+    let active = true;
+    let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+    setGuestChecked(false);
+    setGuestFailure('');
+    const apply = (kind: GuestPhoneKind, failure = '') => {
+      if (!active) return;
+      if (kind !== 'ready') guestCredentialRef.current = null;
+      guestKindRef.current = kind;
+      setGuestKind(kind);
+      setGuestFailure(failure);
+      setGuestChecked(true);
+      setIsLoadingState(false);
+      console.log(`👤 Guest access: phone state ${kind}.`);
+    };
+    void (async () => {
+      try {
+        const downloaded = await fetchGuestCredential(deviceId);
+        if (!active) return;
+        if (!downloaded.ok) {
+          apply(downloaded.status === 403 ? 'expired' : 'missing', downloaded.message);
+          return;
+        }
+        const { credential } = downloaded;
+        const startsAt = Date.parse(credential.starts_at);
+        const endsAt = Date.parse(credential.ends_at);
+        const key = hexToBytes(credential.guest_key);
+        if (key.length !== 32 || Number.isNaN(endsAt) || endsAt <= Date.now()) {
+          apply('expired', 'Guest access is not active.');
+          return;
+        }
+        if (!Number.isNaN(startsAt) && startsAt > Date.now()) {
+          apply('scheduled');
+          expiryTimer = setTimeout(() => {
+            if (!active) return;
+            setGuestCredentialAttempt((value) => value + 1);
+          }, Math.min(startsAt - Date.now(), 60 * 60 * 1000));
+          return;
+        }
+        guestCredentialRef.current = {
+          lockIdHex: credential.lock_id_hex,
+          guestIdHex: credential.guest_id_hex,
+          keyVersion: credential.key_version,
+          key,
+          endsAt,
+        };
+        apply('ready');
+        const armExpiry = () => {
+          const remaining = endsAt - Date.now();
+          if (remaining <= 0) {
+            if (!active) return;
+            guestCredentialRef.current = null;
+            guestKindRef.current = 'expired';
+            setGuestKind('expired');
+            setGuestFailure('');
+            console.log('👤 Guest access: phone state expired. The access window has ended.');
+            return;
+          }
+          expiryTimer = setTimeout(armExpiry, Math.min(remaining, 60 * 60 * 1000));
+        };
+        armExpiry();
+      } catch (error) {
+        if (!active) return;
+        apply('missing', 'Unable to download guest access.');
+        console.log(`👤 Guest access: credential download failed. ${error instanceof Error ? error.message : 'unknown error'}`);
+      }
+    })();
+    return () => {
+      active = false;
+      guestCredentialRef.current = null;
+      if (expiryTimer) clearTimeout(expiryTimer);
+    };
+  }, [isFocused, role, deviceId, guestCredentialAttempt]);
+
+  useEffect(() => {
+    if (!guestChecked || role !== 'guest' || guestKind === 'ready') return;
+    guestCredentialRef.current = null;
+    if (!verifiedConnectionRef.current && !smartLockService.isConnected()) return;
+    intentionalDisconnectRef.current = true;
+    verifiedConnectionRef.current = false;
+    ownedDeviceRef.current = null;
+    setIsConnected(false);
+    setGuestProcess(null);
+    void smartLockService.disconnect();
+  }, [guestChecked, role, guestKind]);
 
   // Only an authenticated connection can enable the controls. Retry unexpected losses.
   useEffect(() => {
@@ -755,6 +1060,67 @@ const LockControlScreen: React.FC = () => {
   // Handle hold completion - send actual BLE command
   const handleHoldComplete = useCallback(async () => {
     setIsHolding(false);
+    if (roleRef.current === 'guest') {
+      const credential = guestCredentialRef.current;
+      setOperationAction('unlock');
+      setIsTransitioning(true);
+      progressAnim.setValue(0);
+      Animated.spring(scaleAnim, { toValue: 1, tension: 50, friction: 3, useNativeDriver: true }).start();
+      setGuestFailure('');
+      setGuestProcess(null);
+      if (!credential || !verifiedConnectionRef.current || guestFollowRef.current || Date.now() >= credential.endsAt) {
+        if (credential && Date.now() >= credential.endsAt) {
+          guestCredentialRef.current = null;
+          guestKindRef.current = 'expired';
+          setGuestKind('expired');
+        }
+        setIsTransitioning(false);
+        return;
+      }
+      const generation = guestFollowGenerationRef.current + 1;
+      guestFollowGenerationRef.current = generation;
+      guestFollowRef.current = true;
+      try {
+        let process = await smartLockService.guestUnlock({
+          lockIdHex: credential.lockIdHex,
+          guestIdHex: credential.guestIdHex,
+          guestKey: credential.key,
+          keyVersion: credential.keyVersion,
+        });
+        while (process === 0x04 && isMountedGlobal.current && focusedRef.current && smartLockService.isConnected()) {
+          const current = guestCredentialRef.current;
+          if (!current || Date.now() >= current.endsAt || !await smartLockService.guestFollowupPending(current.guestIdHex)) break;
+          setGuestProcess(0x04);
+          process = await smartLockService.guestUnlock({
+            lockIdHex: current.lockIdHex,
+            guestIdHex: current.guestIdHex,
+            guestKey: current.key,
+            keyVersion: current.keyVersion,
+          });
+        }
+        if (isMountedGlobal.current) {
+          setGuestFailure('');
+          setGuestProcess(process);
+          if (process === 0x02) {
+            setIsLocked(false);
+            isLockedRef.current = false;
+          }
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Unlock did not finish.';
+        console.log(`👤 Guest access: unlock stopped. ${message}`);
+        if (isMountedGlobal.current) {
+          setGuestProcess(null);
+          setGuestFailure(message);
+        }
+      } finally {
+        if (guestFollowGenerationRef.current === generation) {
+          guestFollowRef.current = false;
+          if (isMountedGlobal.current) setIsTransitioning(false);
+        }
+      }
+      return;
+    }
     setOperationAction(isLockedRef.current ? 'unlock' : 'lock');
     setIsTransitioning(true);
 
@@ -801,7 +1167,10 @@ const LockControlScreen: React.FC = () => {
 
   // Handle press in (start holding)
   const handlePressIn = useCallback(() => {
-    if (roleRef.current !== 'owner' || commandInFlightRef.current || isTransitioning || !isConnected || isLoadingState || isLocked === null) return;
+    const guestReady = roleRef.current === 'guest' && !!guestCredentialRef.current;
+    if (guestReady) {
+      if (guestFollowRef.current || commandInFlightRef.current || isTransitioning || !isConnected || guestProcess === 0x04) return;
+    } else if (roleRef.current !== 'owner' || commandInFlightRef.current || isTransitioning || !isConnected || isLoadingState || isLocked === null) return;
     setIsHolding(true);
     Animated.timing(progressAnim, {
       toValue: 1,
@@ -816,7 +1185,7 @@ const LockControlScreen: React.FC = () => {
     holdTimer.current = setTimeout(() => {
       handleHoldComplete();
     }, LockAnimationConstants.HOLD_DURATION);
-  }, [isConnected, isTransitioning, isLoadingState, isLocked, progressAnim, scaleAnim, handleHoldComplete]);
+  }, [isConnected, isTransitioning, isLoadingState, isLocked, guestProcess, progressAnim, scaleAnim, handleHoldComplete]);
 
   // Handle back navigation
   const isNavigatingBack = useRef(false);
@@ -1010,10 +1379,20 @@ const LockControlScreen: React.FC = () => {
   const unlocked = isConnected && isLocked === false;
   const lockKnown = isConnected && !isLoadingState && isLocked !== null;
   const isOwner = role === 'owner' && roleRef.current === 'owner';
-  const statusTitle = !isBleIdLoaded ? 'Checking access…' : role === 'guest' ? 'Guest access' : !isOwner ? 'Access unavailable' : isDisconnecting ? 'Disconnecting…' : isConnecting ? 'Connecting…' : !isConnected ? 'Disconnected' : isTransitioning ? operationAction === 'lock' ? 'Locking…' : 'Unlocking…' : !lockKnown ? 'Reading lock…' : isLocked ? 'Locked' : 'Unlocked';
-  const statusHint = role === 'guest' ? 'Guest Bluetooth access is not yet available.' : !isOwner ? 'Your access must be verified before Bluetooth controls are available.' : offlineOwner ? 'Offline owner access using previously verified access on this phone.' : !isConnected ? 'Tap the lock to connect via Bluetooth' : isTransitioning ? 'Keep your phone close while the lock moves' : !lockKnown ? 'Reading the lock state' : isLocked ? LockControlConstants.holdToUnlock : LockControlConstants.holdToLock;
+  const guestCanUnlock = role === 'guest' && guestKind === 'ready';
+  const guestChecking = role === 'guest' && isConnected && (isTransitioning || guestProcess === 0x04);
+  const statusTitle = !isBleIdLoaded ? 'Checking access…' : role === 'guest' ? (isConnecting ? 'Connecting…' : guestChecking ? 'Unlocking…' : 'Guest access') : !isOwner ? 'Access unavailable' : isDisconnecting ? 'Disconnecting…' : isConnecting ? 'Connecting…' : !isConnected ? 'Disconnected' : isTransitioning ? operationAction === 'lock' ? 'Locking…' : 'Unlocking…' : !lockKnown ? 'Reading lock…' : isLocked ? 'Locked' : 'Unlocked';
+  const statusHint = role === 'guest'
+    ? guestStatusHint(guestKind, isConnected, guestProcess, guestFailure, guestChecked, guestChecking)
+    : !isOwner ? 'Your access must be verified before Bluetooth controls are available.' : offlineOwner ? 'Offline owner access using previously verified access on this phone.' : !isConnected ? 'Tap the lock to connect via Bluetooth' : isTransitioning ? 'Keep your phone close while the lock moves' : !lockKnown ? 'Reading the lock state' : isLocked ? LockControlConstants.holdToUnlock : LockControlConstants.holdToLock;
   const pulseStyle = { transform: [{ scale: pulseAnim }] };
-  const onHeroPress = () => { if (!isConnected) void handleReconnect(); };
+  const onHeroPress = () => {
+    if (role === 'guest') {
+      if (!isConnected && guestCanUnlock) void connectGuest();
+      return;
+    }
+    if (!isConnected) void handleReconnect();
+  };
   const disconnect = async () => {
     if (disconnectingRef.current || connectingRef.current) return;
     disconnectingRef.current = true;
@@ -1103,12 +1482,12 @@ return ((<View style={styles.screen}>
           <View style={styles.hero}>
             <View style={styles.heroStage}>
               <Animated.View pointerEvents="none" style={[styles.heroPulse, connected && styles.heroPulseConnected, pulseStyle]} />
-              <TouchableOpacity accessibilityRole="button" accessibilityLabel={connected ? (unlocked ? 'Lock' : 'Unlock') : 'Connect'}
-                disabled={!isOwner || busy || (connected && !lockKnown)} onPress={onHeroPress} onPressIn={handlePressIn} onPressOut={handlePressOut} activeOpacity={0.85}
+              <TouchableOpacity accessibilityRole="button" accessibilityLabel={connected ? (role === 'guest' ? 'Unlock' : unlocked ? 'Lock' : 'Unlock') : 'Connect'}
+                disabled={role === 'guest' ? (!guestCanUnlock || busy || guestChecking) : (!isOwner || busy || (connected && !lockKnown))} onPress={onHeroPress} onPressIn={handlePressIn} onPressOut={handlePressOut} activeOpacity={0.85}
                 style={[styles.heroRing, connected && styles.heroRingConnected]}>
                 <View style={[styles.heroButton, connected && styles.heroButtonConnected]}>
                   {isConnecting ? <ConnectionMotion /> : connected
-                    ? <LockMotion locked={isLocked} active={isTransitioning} action={operationAction} holding={isHolding} holdProgress={progressAnim} />
+                    ? <LockMotion locked={isLocked} active={isTransitioning || guestChecking} action={operationAction} holding={isHolding} holdProgress={progressAnim} />
                     : <Ionicons name="bluetooth" size={52} color={colors.surface} />}
                 </View>
               </TouchableOpacity>
@@ -1118,8 +1497,8 @@ return ((<View style={styles.screen}>
               <Typography variant="h2" color={colors.surface} style={styles.statusTitle} numberOfLines={1}>{statusTitle}</Typography>
             </View>
             <Typography variant="caption" color="#C7D0DD" style={styles.statusHint}>{statusHint}</Typography>
-            {isOwner && <TouchableOpacity style={[styles.linkButton, connected ? styles.disconnectButton : styles.connectButton]} accessibilityRole="button"
-              disabled={busy} onPress={connected ? disconnect : connect} activeOpacity={0.8}>
+            {(isOwner || guestCanUnlock) && <TouchableOpacity style={[styles.linkButton, connected ? styles.disconnectButton : styles.connectButton]} accessibilityRole="button"
+              disabled={busy} onPress={connected ? disconnect : role === 'guest' ? () => { void connectGuest(); } : connect} activeOpacity={0.8}>
               <Ionicons name={connected ? 'close-circle-outline' : 'bluetooth'} size={18} color={connected ? colors.surface : colors.text} />
               <Typography variant="body" color={connected ? colors.surface : colors.text} style={styles.actionLabel}>
                 {connected ? 'Disconnect' : 'Connect'}

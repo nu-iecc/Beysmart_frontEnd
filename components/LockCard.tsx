@@ -48,7 +48,9 @@ export function AddLockCard({ onPress }: { onPress: () => void }) {
 
 export const lockRole = (device: { role?: string; access_role?: string; is_owner?: boolean }): 'owner' | 'guest' | undefined => {
   const role = device.role || device.access_role;
-  return role === 'owner' || role === 'guest' ? role : device.is_owner === true ? 'owner' : undefined;
+  if (role === 'guest') return 'guest';
+  if (role === 'owner' || role === 'super_admin') return 'owner';
+  return device.is_owner === true ? 'owner' : undefined;
 };
 
 const styles = StyleSheet.create({

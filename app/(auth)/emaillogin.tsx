@@ -16,6 +16,16 @@ import TextField from '@/design-system/inputs/TextField';
 import { authAPI, biometricsService, LoginRequest } from '@/services';
 import apiClient from '@/utils/api';
 
+function logVerificationFailure(status: number | undefined, data: unknown): void {
+  let body = 'no response body';
+  try {
+    body = JSON.stringify(data ?? null);
+  } catch {
+    body = 'unreadable response';
+  }
+  console.log(`👤 Guest access: invitation verification was rejected${status ? ` (${status})` : ''}. ${body}`);
+}
+
 export default function EmailLoginScreen() {
   const router = useRouter();
   const navigation = useNavigation();
@@ -70,10 +80,11 @@ export default function EmailLoginScreen() {
           email: identifier,
           otp: invitationCode.trim(),
         }, {
-          validateStatus: status => (status >= 200 && status < 300) || status === 401 || status === 403,
+          validateStatus: status => (status >= 200 && status < 300) || status === 400 || status === 401 || status === 403,
         });
         if (!isCurrent(version)) return;
-        if (status === 401 || status === 403 || data?.success === false) {
+        if (status === 400 || status === 401 || status === 403 || data?.success === false) {
+          logVerificationFailure(status, data);
           setError('Invitation verification failed. Please check your email and code and try again.');
           return;
         }
@@ -142,6 +153,7 @@ export default function EmailLoginScreen() {
     } catch (err: any) {
       if (!isCurrent(version)) return;
       if (useInvitationCode && err.response) {
+        logVerificationFailure(err.response.status, err.response.data);
         setError('Invitation verification failed. Please check your email and code and try again.');
       } else if (err.response?.status === 401) {
         setError(ERROR_MESSAGES.INVALID_CREDENTIALS);

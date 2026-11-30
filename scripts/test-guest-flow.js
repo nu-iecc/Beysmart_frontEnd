@@ -30,7 +30,7 @@ function load(file, mocks = {}) {
 
 function locksWith(get) {
   return load('services/locks.ts', {
-    '@/constants/api': { BASE_URL },
+    '@/constants/api': { BASE_URL, DEVICE_USER_ROLES: { SUPER_ADMIN: 'super_admin', OWNER: 'owner', GUEST: 'guest' } },
     '@/utils/api': { default: { get }, __esModule: true },
   });
 }
@@ -38,7 +38,11 @@ function locksWith(get) {
 test('lock roles fail closed and explicit roles override ownership hints', () => {
   const { deviceRole } = locksWith(() => { throw new Error('unexpected request'); });
   assert.equal(deviceRole({ role: 'guest', is_owner: true }), 'guest');
+  assert.equal(deviceRole({ role: 'super_admin' }), 'owner');
+  assert.equal(deviceRole({ role: 'super_admin', is_owner: false }), 'owner');
+  assert.equal(deviceRole({ access_role: 'super_admin' }), 'owner');
   assert.equal(deviceRole({ role: 'unexpected', is_owner: true }), undefined);
+  assert.equal(deviceRole({ role: null, is_owner: true }), undefined);
   assert.equal(deviceRole({ access_role: 'owner' }), 'owner');
   assert.equal(deviceRole({ is_owner: true }), 'owner');
   assert.equal(deviceRole({ is_owner: false }), undefined);
@@ -236,12 +240,23 @@ function screen(file, options = {}) {
     '@/design-system/Layout': { Grid: {}, Margin: {}, Padding: {} },
     '@/design-system/icons/filled/BackIcon': defaultModule('Back'), '@/design-system/icons/filled/HomeIcon': defaultModule('Home'),
     '@/design-system/inputs/TextField': defaultModule('TextField'),
+    '@/design-system/inputs/Dropdown': defaultModule('Dropdown'),
     '../../design-system/inputs': { TextField: 'TextField' },
     '../../design-system/auth/constants': constants, '../../design-system/Buttons/Buttons': { AppButton: 'AppButton' },
     '../../design-system/Layout/margins': { Margin: {} }, '../../design-system/Layout/padding': { Padding: {} },
     '../../design-system/Layout/spacing': { Spacing: {} }, '../../design-system/typography/typography': { Typography: 'Typography' },
     '../../utils/passwordValidation': password, '@expo/vector-icons': { Ionicons: 'Ionicons' },
     'sonner-native': { toast: { success: message => toasts.push(['success', message]), error: message => toasts.push(['error', message]) } },
+    '@/src/guest/schedule': load('src/guest/schedule.ts', { '../ble/shield/bytes': load('src/ble/shield/bytes.ts') }),
+    '@/src/guest/remote': load('src/guest/remote.ts', {
+      '@/utils/api': defaultModule(api),
+      axios: { isAxiosError: error => !!error?.isAxiosError },
+    }),
+    '@/src/guest/live': {
+      rememberGuestWindow: async () => {},
+      refreshGuestAccess: async () => [],
+      requestGuestRevocation: async () => {},
+    },
   };
   const Component = load(file, mocks).default;
   function render() {
@@ -347,9 +362,22 @@ test('owner invite rechecks role and sends normalized email', async () => {
   setField(s, 'Guest email', ' Guest@Example.com ');
   setField(s, 'Phone number (optional)', ' +20 123456 ');
   await press(s, 'Send invitation');
-  assert.equal(s.requests.filter(x => x.method === 'get').length, 2);
-  assert.equal(s.requests[2].url, 'home/devices/lock%2F1/invite-guest/');
-  assert.deepEqual(s.requests[2].data, { invitee_email: 'guest@example.com', invitee_phone: '+20 123456', role: 'guest' });
+  const post = s.requests.filter(x => x.method === 'post');
+  assert.equal(post.length, 1);
+  assert.equal(post[0].url, 'home/devices/lock%2F1/invite-guest/');
+  assert.equal(post[0].data.device, 'lock/1');
+  assert.equal(post[0].data.invitee_email, 'guest@example.com');
+  assert.equal(post[0].data.invitee_phone, '+20123456');
+  assert.equal(post[0].data.role, 'guest');
+  assert.equal(post[0].data.message, 'You have been invited to this lock.');
+  assert.equal(post[0].data.access_starts.includes('.'), false);
+  assert.equal(post[0].data.access_expires.includes('.'), false);
+  assert.ok(post[0].data.access_starts.endsWith('Z'));
+  assert.ok(post[0].data.access_expires.endsWith('Z'));
+  assert.ok(Date.parse(post[0].data.access_expires) > Date.parse(post[0].data.access_starts));
+  assert.ok(Date.parse(post[0].data.access_expires) > Date.now());
+  assert.ok(s.requests.some(x => x.method === 'get' && x.url === 'home/devices/lock%2F1/guest-spares/'));
+  assert.ok(s.requests.some(x => x.method === 'get' && x.url === 'home/devices/lock%2F1/guest-invitations/'));
   assert.deepEqual(s.toasts, [['success', 'Invitation code sent.']]);
 });
 

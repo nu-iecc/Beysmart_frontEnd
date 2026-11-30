@@ -37,6 +37,7 @@ const AddDevice16 = () => {
       deviceName: params.deviceName as string,
       homeName: params.homeName as string || params.deviceLocation as string,
       deviceId: params.deviceId as string,
+      role: 'owner',
     };
 
     // Add BLE device ID if available

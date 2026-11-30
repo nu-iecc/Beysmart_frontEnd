@@ -198,6 +198,7 @@ test('a failed lock command does not confirm or clear the owner', async () => {
       isConnected: () => connected,
       async disconnectFromDevice() { calls.push('disconnect'); connected = false; },
     },
+    './shield/bytes': { hexToBytes: () => new Uint8Array() },
     './shield/errors': {},
     './shield/ownerReset': loadTypeScript('shield/ownerReset.ts'),
     './shield/reconnect': {},
@@ -226,6 +227,8 @@ test('a failed lock command does not confirm or clear the owner', async () => {
       async markOwnerResetLocalCleared() { calls.push('local-flag'); },
     },
     './shield/uuids': {},
+    '../guest/schedule': { guestLookupSettled: (process) => process === 0x02 || process === 0x03 || process === 0xff },
+    '../guest/store': { async loadGuestCursor() { return { counter: 0n, pending: false }; }, async saveGuestCursor() {} },
     './types': types,
   });
 
@@ -275,6 +278,7 @@ test('a lost reset response keeps local credentials unless the lock is unclaimed
       isConnected: () => connected,
       async disconnectFromDevice() { calls.push('disconnect'); connected = false; },
     },
+    './shield/bytes': { hexToBytes: () => new Uint8Array() },
     './shield/errors': loadTypeScript('shield/errors.ts'),
     './shield/ownerReset': loadTypeScript('shield/ownerReset.ts'),
     './shield/reconnect': {},
@@ -315,6 +319,8 @@ test('a lost reset response keeps local credentials unless the lock is unclaimed
       },
     },
     './shield/uuids': {},
+    '../guest/schedule': { guestLookupSettled: (process) => process === 0x02 || process === 0x03 || process === 0xff },
+    '../guest/store': { async loadGuestCursor() { return { counter: 0n, pending: false }; }, async saveGuestCursor() {} },
     './types': types,
   });
 

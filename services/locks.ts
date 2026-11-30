@@ -1,17 +1,19 @@
-import { BASE_URL } from '@/constants/api';
+import { BASE_URL, DEVICE_USER_ROLES } from '@/constants/api';
 import apiClient from '@/utils/api';
 import type { AxiosResponse } from 'axios';
 
 type RoleFields = { role?: string | null; access_role?: string | null; is_owner?: boolean };
 
-/** An explicit server role takes precedence over legacy ownership hints. */
+function normalizeDeviceRole(role: string | null): 'owner' | 'guest' | undefined {
+  if (role === 'guest') return 'guest';
+  if (role === 'owner' || role === DEVICE_USER_ROLES.SUPER_ADMIN) return 'owner';
+  return undefined;
+}
+
+/** An explicit server role takes precedence over legacy ownership hints. A home owner is super_admin and uses the lock as its owner. */
 export function deviceRole(device: RoleFields): 'owner' | 'guest' | undefined {
-  if (device.role !== undefined) {
-    return device.role === 'owner' || device.role === 'guest' ? device.role : undefined;
-  }
-  if (device.access_role !== undefined) {
-    return device.access_role === 'owner' || device.access_role === 'guest' ? device.access_role : undefined;
-  }
+  if (device.role !== undefined) return normalizeDeviceRole(device.role);
+  if (device.access_role !== undefined) return normalizeDeviceRole(device.access_role);
   return device.is_owner === true ? 'owner' : undefined;
 }
 

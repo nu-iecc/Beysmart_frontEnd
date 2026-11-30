@@ -27,7 +27,10 @@ import {
     noteScan,
     ProbeOutcome,
 } from './shield/reconnect';
+import { hexToBytes } from './shield/bytes';
 import { ownerResetErrorText, ownerResetLog, OwnerResetUnknownError } from './shield/ownerReset';
+import { guestLookupSettled } from '../guest/schedule';
+import { loadGuestCursor, saveGuestCursor } from '../guest/store';
 import { shieldSession, ShieldStatus } from './shield/session';
 import { clearOwnerLocalRecords, loadDeviceBinding, loadOwnerResetConfirmed, loadStrictDeviceBinding, markOwnerResetConfirmed, markOwnerResetLocalCleared, markOwnerResetUnclaimed, rememberPendingLock, resolveExpectedLock, saveDeviceBinding, updateBoundPeripheral } from './shield/store';
 import { SHIELD_OP } from './shield/uuids';
@@ -454,6 +457,105 @@ class SmartLockService {
     } else {
       ownerResetLog(`disconnected after the confirmed reset for device ${deviceId}.`);
     }
+  }
+
+  public guestLockIdHex(): string | null {
+    return shieldSession.getLockIdHex();
+  }
+
+  public async sendGuestAdmin(opcode: number, plaintext: Uint8Array): Promise<Uint8Array> {
+    return shieldSession.guestAdmin(opcode, plaintext);
+  }
+
+  /** Find the lock by its persistent Lock ID. Does not use the owner credential. */
+  public async connectGuestLock(lockIdHex: string): Promise<void> {
+    const expected = lockIdHex.trim().toLowerCase();
+    if (isConnected()) {
+      try {
+        const found = await shieldSession.readLockIdentity();
+        if (found === expected) {
+          this.currentState.isConnected = true;
+          console.log(`👤 Guest access: already connected to lock ${expected}.`);
+          return;
+        }
+      } catch (error) {
+        console.log('👤 Guest access: the current link is not the invited lock.');
+      }
+      await this.abandonCandidate();
+    }
+    const ids = await this.scanShieldPeripherals(6000);
+    for (const id of ids) {
+      try {
+        await connectToDevice(id, 8000);
+        const found = await shieldSession.readLockIdentity();
+        if (found === expected) {
+          this.currentState.isConnected = true;
+          this.emit('connected', { deviceId: id });
+          console.log(`👤 Guest access: connected to lock ${expected}.`);
+          return;
+        }
+      } catch (error) {
+        console.log(`👤 Guest access: candidate ${id} was not the invited lock.`);
+      }
+      await this.abandonCandidate();
+    }
+    throw new Error('Could not find the invited lock.');
+  }
+
+  /**
+   * Unlock as a guest, then look up completion. An accepted command is not mechanical success.
+   * A pending counter is only looked up again. Lookup never starts another motion.
+   * Returns the lookup process byte: 0x02, 0x03, 0x04, or 0xff.
+   */
+  public async guestFollowupPending(guestIdHex: string): Promise<boolean> {
+    const cursor = await loadGuestCursor(guestIdHex);
+    return cursor.pending && cursor.counter > 0n;
+  }
+
+  public async guestUnlock(input: {
+    lockIdHex: string;
+    guestIdHex: string;
+    guestKey: Uint8Array;
+    keyVersion: number;
+  }): Promise<number | null> {
+    const cursor = await loadGuestCursor(input.guestIdHex);
+    const counter = cursor.pending ? cursor.counter : cursor.counter + 1n;
+    const identity = {
+      lockId: hexToBytes(input.lockIdHex),
+      guestId: hexToBytes(input.guestIdHex),
+      guestKey: input.guestKey,
+      keyVersion: input.keyVersion,
+      counter,
+    };
+    if (!cursor.pending) {
+      const executed = await shieldSession.guestRound({ ...identity, receiptMode: 0x00 });
+      if (executed.result !== 0x00) {
+        throw new Error('The lock did not accept the unlock.');
+      }
+      await saveGuestCursor(input.guestIdHex, counter, true);
+      await waitForGuestLookup(800);
+    }
+    let lastProcess: number | null = 0x04;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      if (!this.isConnected()) {
+        console.log(`👤 Guest access: lookup counter ${counter.toString()} stopped. The link dropped. The attempt stays pending.`);
+        return 0x04;
+      }
+      if (attempt > 0) await waitForGuestLookup(800);
+      try {
+        const looked = await shieldSession.guestRound({ ...identity, receiptMode: 0x01 });
+        lastProcess = looked.process ?? 0x04;
+        if (guestLookupSettled(looked.process)) {
+          await saveGuestCursor(input.guestIdHex, counter, false);
+          return looked.process;
+        }
+        console.log(`👤 Guest access: lookup counter ${counter.toString()} is still in progress.`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'lookup failed';
+        console.log(`👤 Guest access: lookup counter ${counter.toString()} was not ready. ${message} The attempt stays pending.`);
+      }
+    }
+    return lastProcess;
   }
 
   /**
@@ -1388,5 +1490,9 @@ class SmartLockService {
 }
 
 // Export singleton instance
+function waitForGuestLookup(delayMs: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, delayMs));
+}
+
 export const smartLockService = SmartLockService.getInstance();
 export default smartLockService;

@@ -16,7 +16,7 @@ import {
     readU32,
     SENTINEL_REF,
 } from './bytes';
-import { buildAppProof, buildAuthStart, buildClaimProof, buildClaimStart, sealCommand } from './codec';
+import { buildAppProof, buildAuthStart, buildClaimProof, buildClaimStart, buildGuestAuthStart, sealCommand } from './codec';
 import {
     claimBindingProof,
     claimSessionKey,
@@ -30,6 +30,7 @@ import { ShieldCommandError, ShieldIdentityError } from './errors';
 import { isTerminalProcessMatch, matchProcessEvent } from './processEvent';
 import { randomBytes } from './random';
 import { sameLock } from './reconnect';
+import { parseGuestResult } from '../../guest/schedule';
 import { claimAllowedAfterReset, ownerResetErrorText, ownerResetFrameReady, ownerResetLog, ownerResetOutcome, OwnerResetUnknownError, ownershipEpochFromAuthChallenge } from './ownerReset';
 import { clearExpectUnclaimed, expectsUnclaimed, loadOwner, saveOwner, StoredOwner } from './store';
 import { readTestKSetup } from './testConfig';
@@ -257,6 +258,90 @@ class ShieldSession {
         throw new Error('The lock is not unclaimed. Local owner kept.');
       }
       ownerResetLog(`unclaimed check phase 0x00 confirmed for lock ${lockIdHex}. Claim proof was not sent.`);
+    });
+  }
+
+  /** Read ProtocolInfo only. Does not claim or authenticate. */
+  public async readLockIdentity(): Promise<string> {
+    return this.enqueue(async () => {
+      await this.requestMtu();
+      await this.ensureMonitors();
+      return bytesToHex(await this.readProtocolInfo());
+    });
+  }
+
+  /**
+   * One guest challenge-response. receiptMode 0 executes unlock. receiptMode 1 only looks up completion.
+   * An accepted execute stays in progress until a later lookup says otherwise.
+   */
+  public async guestRound(input: {
+    lockId: Uint8Array;
+    guestId: Uint8Array;
+    guestKey: Uint8Array;
+    keyVersion: number;
+    counter: bigint;
+    receiptMode: number;
+  }): Promise<{ result: number; process: number | null; counter: bigint | null }> {
+    return this.enqueue(async () => {
+      await this.requestMtu();
+      await this.ensureMonitors();
+      const seen = await this.readProtocolInfo();
+      if (!equalBytes(seen, input.lockId)) {
+        throw new Error('This lock is not the invited device.');
+      }
+      const nonceApp = await randomBytes(16);
+      console.log(`👤 Guest access: auth receipt ${input.receiptMode === 0x01 ? 'lookup' : 'unlock'} counter ${input.counter.toString()}.`);
+      await writeCharacteristic(
+        SHIELD_SERVICE_UUID,
+        SHIELD_AUTH_RX_UUID,
+        buildGuestAuthStart({
+          lockId: input.lockId,
+          guestId: input.guestId,
+          keyVersion: input.keyVersion,
+          nonceApp,
+          counter: input.counter,
+          receiptMode: input.receiptMode,
+        })
+      );
+      const challenge = await this.queues.auth.wait(45000);
+      this.assertNotError(challenge, 0x02, 'Guest auth');
+      if (challenge.length !== 152 || challenge[0] !== 0x02 || challenge[1] !== 0x02) {
+        throw new Error(`Guest auth challenge was ${challenge.length} bytes.`);
+      }
+      const transcript = challenge.slice(2, 120);
+      this.assertGuestTranscript(transcript, { ...input, nonceApp });
+      const keys = verifyLockProof(input.guestKey, transcript, challenge.slice(120, 152));
+      const contextId = transcript.slice(71, 87);
+      await writeCharacteristic(SHIELD_SERVICE_UUID, SHIELD_AUTH_RX_UUID, buildAppProof(contextId, keys.appProof));
+      const frame = await this.queues.auth.wait(30000);
+      this.assertNotError(frame, 0x02, 'Guest result');
+      const opened = this.openFrame(frame, {
+        key: keys.kL2c,
+        kind: 0x14,
+        role: 0x01,
+        lockId: input.lockId,
+        contextId,
+        sequence: 0,
+        reference: SENTINEL_REF,
+        opcode: SHIELD_OP.UNLOCK_NO_LATCH,
+      });
+      const parsed = parseGuestResult(opened.plaintext);
+      if (parsed.result === 0x00 && (parsed.counter !== input.counter || readU16(opened.plaintext, 9) !== SHIELD_OP.UNLOCK_NO_LATCH)) {
+        throw new Error('Guest result did not match this unlock.');
+      }
+      console.log(`👤 Guest access: result 0x${parsed.result.toString(16)} process ${parsed.process === null ? 'none' : `0x${parsed.process.toString(16)}`}.`);
+      return parsed;
+    });
+  }
+
+  /** Owner-authenticated guest administration. The caller supplies the plaintext. */
+  public async guestAdmin(opcode: number, plaintext: Uint8Array): Promise<Uint8Array> {
+    return this.enqueue(async () => {
+      await this.ensureOwnerSession();
+      if (this.live?.mode !== 0x00) {
+        throw new Error('Guest management requires an authenticated owner session.');
+      }
+      return this.sendCommand(opcode, plaintext);
     });
   }
 
@@ -607,6 +692,14 @@ class ShieldSession {
       ownerResetLog('stopped. Owner reset frame was not an 88-byte authenticated packet. It was not sent. Local owner kept.');
       throw new Error('Owner reset packet was rejected before it was sent.');
     }
+    const guestFrameLength = opcode === SHIELD_OP.ADD_GUEST ? 125
+      : opcode === SHIELD_OP.REVOKE_USER || opcode === SHIELD_OP.DISABLE_USER ? 93
+      : opcode === SHIELD_OP.USER_STATUS ? 89
+      : 0;
+    if (guestFrameLength !== 0 && frame.length !== guestFrameLength) {
+      console.log(`👤 Guest access: stopped. Command 0x${opcode.toString(16)} was ${frame.length} bytes. It was not sent.`);
+      throw new Error('Guest command was not sent.');
+    }
     live.c2l += 1;
     console.log(`➡️ Command 0x${opcode.toString(16).padStart(4, '0')} seq ${sequence} (${frame.length} bytes)`);
 
@@ -904,6 +997,39 @@ class ShieldSession {
       throw new Error('Protected frame reference did not match.');
     }
     return { kind, opcode, reference: Number(readBig(frame, 44)), plaintext };
+  }
+
+  private assertGuestTranscript(
+    transcript: Uint8Array,
+    expected: {
+      lockId: Uint8Array;
+      guestId: Uint8Array;
+      keyVersion: number;
+      nonceApp: Uint8Array;
+      counter: bigint;
+      receiptMode: number;
+    }
+  ): void {
+    if (
+      transcript.length !== 118 ||
+      transcript[0] !== 0x02 ||
+      transcript[1] !== 0x01 ||
+      transcript[2] !== 0x01 ||
+      transcript[87] !== 0x01 ||
+      transcript[88] !== 0x02 ||
+      transcript[101] !== expected.receiptMode ||
+      readU32(transcript, 35) !== expected.keyVersion ||
+      readBig(transcript, 89) !== expected.counter ||
+      !equalBytes(transcript.slice(3, 19), expected.lockId) ||
+      !equalBytes(transcript.slice(19, 35), expected.guestId) ||
+      !equalBytes(transcript.slice(39, 55), expected.nonceApp) ||
+      !nonzero(transcript.slice(55, 71)) ||
+      !nonzero(transcript.slice(71, 87)) ||
+      !nonzero(transcript.slice(102, 118)) ||
+      readU32(transcript, 97) === 0
+    ) {
+      throw new Error('Guest auth transcript did not match this phone.');
+    }
   }
 
   private assertTranscript(

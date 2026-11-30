@@ -9,11 +9,13 @@ import { colors } from '../../design-system/colors/colors';
 import { Spacing } from '../../design-system/Layout/spacing';
 import { Typography } from '../../design-system/typography/typography';
 import { CalibrationProcessState, smartLockService } from '../../src/ble';
+import { fillGuestSparesForDevice } from '../../src/guest/live';
 
 const AddDevice15 = () => {
   const params = useLocalSearchParams();
 
   const [isWaiting, setIsWaiting] = useState(true);
+  const [statusText, setStatusText] = useState('Keep your lock nearby while it completes calibration.');
   const [calibrationResult, setCalibrationResult] = useState<CalibrationProcessState | null>(null);
 
   // Wait for calibration result when component mounts
@@ -34,13 +36,23 @@ const AddDevice15 = () => {
 
         console.log('📊 Final calibration result:', result);
         setCalibrationResult(result);
-        setIsWaiting(false);
 
         if (result === CalibrationProcessState.SUCCESS) {
           // Don't clear calibration subscriptions - they're harmless and clearing them
           // causes native crashes when the subscription tries to be cancelled later.
           // The 0xDD04 characteristic won't send notifications after calibration anyway.
 
+          const createdDeviceId = Array.isArray(params.deviceId) ? params.deviceId[0] : params.deviceId;
+          if (typeof createdDeviceId === 'string' && createdDeviceId.trim()) {
+            setStatusText('Saving guest keys on this lock.');
+            try {
+              await fillGuestSparesForDevice(createdDeviceId);
+            } catch (spareError) {
+              console.log(`👤 Guest access: spare keys were not stored. ${spareError instanceof Error ? spareError.message : 'unknown error'}`);
+            }
+          }
+
+          setIsWaiting(false);
           // Success! Navigate to success screen after a brief delay
           setTimeout(() => {
             router.push({
@@ -54,6 +66,8 @@ const AddDevice15 = () => {
               }
             });
           }, 1000);
+        } else {
+          setIsWaiting(false);
         }
       } catch (error) {
         console.error('❌ Calibration timeout or error:', error);
@@ -106,7 +120,7 @@ const AddDevice15 = () => {
 
   // Waiting state
   if (isWaiting) {
-    return (<SetupMoment title="Finishing calibration" subtitle="Keep your lock nearby while it completes calibration." busy showBack={false} art={<LockLoader size={64} tone="lime" />} actions={<View />} />);
+    return (<SetupMoment title="Finishing calibration" subtitle={statusText} busy showBack={false} art={<LockLoader size={64} tone="lime" />} actions={<View />} />);
   }
 
   // Failure state
