@@ -9,18 +9,20 @@ interface LockCardProps {
   name: string;
   location: string;
   role?: 'owner' | 'guest';
+  badge?: string;
   connectionLabel?: string;
   stateLabel?: string;
   onPress: () => void;
 }
 
 /** A lock in the user's list, with an Owner or Guest badge when the role is known. */
-export default function LockCard({ name, location, role, connectionLabel = 'Not connected', stateLabel, onPress }: LockCardProps) {
-  return <TouchableOpacity style={styles.lockCard} activeOpacity={0.85} accessibilityRole="button" accessibilityLabel={`${name}, ${connectionLabel}`} onPress={onPress}>
+export default function LockCard({ name, location, role, badge, connectionLabel = 'Not connected', stateLabel, onPress }: LockCardProps) {
+  const badgeText = badge || (role === 'owner' ? 'Owner' : role === 'guest' ? 'Guest' : '');
+  return <TouchableOpacity style={styles.lockCard} activeOpacity={0.85} accessibilityRole="button" accessibilityLabel={`${name}, ${badgeText || connectionLabel}`} onPress={onPress}>
     <View style={styles.cardTop}>
       <View style={styles.icon}><Beylock width={22} height={38} color={colors.surface} /></View>
-      {!!role && <View style={[styles.roleBadge, role === 'guest' && styles.roleBadgeGuest]}>
-        <Typography variant="caption" color={colors.text} style={styles.roleLabel}>{role === 'owner' ? 'Owner' : 'Guest'}</Typography>
+      {!!badgeText && <View style={[styles.roleBadge, role !== 'owner' && styles.roleBadgeGuest]}>
+        <Typography variant="caption" color={colors.text} style={styles.roleLabel}>{badgeText}</Typography>
       </View>}
     </View>
     <View style={styles.cardBottom}>

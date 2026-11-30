@@ -46,6 +46,10 @@ test('lock roles fail closed and explicit roles override ownership hints', () =>
   assert.equal(deviceRole({ access_role: 'owner' }), 'owner');
   assert.equal(deviceRole({ is_owner: true }), 'owner');
   assert.equal(deviceRole({ is_owner: false }), undefined);
+  const { deviceAccessPending } = locksWith(() => { throw new Error('unexpected request'); });
+  assert.equal(deviceAccessPending({ access_state: 'pending', role: 'guest' }), true);
+  assert.equal(deviceAccessPending({ access_state: 'active', role: 'guest' }), false);
+  assert.equal(deviceAccessPending({ role: 'owner' }), false);
 });
 
 test('device pages are combined and deduplicated; unsafe and cyclic links are rejected', async () => {
@@ -240,6 +244,7 @@ function screen(file, options = {}) {
     '@/design-system/Layout': { Grid: {}, Margin: {}, Padding: {} },
     '@/design-system/icons/filled/BackIcon': defaultModule('Back'), '@/design-system/icons/filled/HomeIcon': defaultModule('Home'),
     '@/design-system/inputs/TextField': defaultModule('TextField'),
+    '@/design-system/inputs/OTPInputField': defaultModule('OTPInputField'),
     '@/design-system/inputs/Dropdown': defaultModule('Dropdown'),
     '../../design-system/inputs': { TextField: 'TextField' },
     '../../design-system/auth/constants': constants, '../../design-system/Buttons/Buttons': { AppButton: 'AppButton' },
@@ -262,7 +267,7 @@ function screen(file, options = {}) {
   function render() {
     cursor = 0;
     effects = [];
-    tree = Component();
+    tree = Component(options.props || {});
     const pending = effects;
     effects = [];
     pending.forEach(effect => effect());
@@ -435,6 +440,54 @@ test('temporary owner-detail server errors should remain retryable', async () =>
   await flush(); s.render(); setField(s, 'Guest email', 'guest@example.com');
   await press(s, 'Send invitation'); s.render();
   assert.equal(s.find(node => node.props?.children?.includes('Owner access required')).length, 0);
+});
+
+function remoteWith(post) {
+  return load('src/guest/remote.ts', {
+    '@/utils/api': { __esModule: true, default: { post, get: async () => { throw new Error('unexpected get'); } } },
+    axios: { isAxiosError: error => !!error?.isAxiosError },
+  });
+}
+
+test('claiming a guest invite sends only the code for the logged-in account', async () => {
+  const calls = [];
+  const remote = remoteWith(async (url, data, config) => {
+    calls.push({ url, data });
+    assert.equal(config.validateStatus(400), true);
+    assert.equal(config.validateStatus(404), true);
+    assert.equal(config.validateStatus(401), false);
+    return { status: 200, data: { credential_assigned: true, guest_id_hex: '11'.repeat(16), device: { id: 117, role: 'guest', access_state: 'active' } } };
+  });
+  assert.deepEqual(await remote.claimGuestInvite('117', '1234'), { ok: true });
+  assert.deepEqual(calls, [{ url: 'home/devices/117/claim-guest-invite/', data: { otp: '1234' } }]);
+});
+
+test('a wrong invitation code stays pending', async () => {
+  const remote = remoteWith(async () => ({ status: 400, data: { error: 'Invalid or expired OTP.' } }));
+  assert.deepEqual(await remote.claimGuestInvite('117', '0000'), { ok: false, status: 400, message: 'Invalid or expired OTP.' });
+});
+
+test('a missing invitation reports that there is nothing to accept', async () => {
+  const remote = remoteWith(async () => ({ status: 404, data: { error: 'No pending guest invitation for this lock.' } }));
+  const result = await remote.claimGuestInvite('117', '1234');
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 404);
+  assert.equal(result.message, 'No pending guest invitation for this lock.');
+});
+
+test('the invite code accepts on the current account and keeps a bad code on screen', async () => {
+  const accepted = [];
+  let posted;
+  const s = screen('components/GuestInviteCode.tsx', {
+    props: { deviceId: '117', onAccepted: () => accepted.push(true) },
+    post: async (url, data) => { posted = { url, data }; return { status: 400, data: { error: 'Invalid or expired OTP.' } }; },
+  });
+  await s.byProp('length', 4).props.onComplete('1234');
+  s.render();
+  assert.deepEqual(posted, { url: 'home/devices/117/claim-guest-invite/', data: { otp: '1234' } });
+  assert.deepEqual(accepted, []);
+  assert.equal(s.byProp('length', 4).props.error, true);
+  assert.equal(s.byProp('length', 4).props.statusText, 'Invalid or expired OTP.');
 });
 
 test('an invite response after leaving the screen must not display a stale toast', async () => {

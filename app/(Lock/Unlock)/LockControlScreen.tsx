@@ -1,4 +1,5 @@
 import ConnectionMotion from '@/components/ConnectionMotion';
+import GuestInviteCode from '@/components/GuestInviteCode';
 import LockLoader from '@/components/LockLoader';
 import LockMotion from '@/components/LockMotion';
 import { BASE_URL, getMediaUrl } from '@/constants/api';
@@ -162,6 +163,7 @@ const LockControlScreen: React.FC = () => {
   const [roleError, setRoleError] = useState('');
   const [roleRetry, setRoleRetry] = useState(0);
   const [offlineOwner, setOfflineOwner] = useState(false);
+  const [accessGate, setAccessGate] = useState<'unknown' | 'pending' | 'active'>('unknown');
 
   // State
   const [isLocked, setIsLocked] = useState<boolean | null>(null); // null = not loaded yet
@@ -333,6 +335,7 @@ const LockControlScreen: React.FC = () => {
     setRole(null);
     setRoleError('');
     setOfflineOwner(false);
+    setAccessGate('unknown');
     setIsBleIdLoaded(false);
     deviceBleIdRef.current = bleDeviceId || null;
     const fetchDetail = async () => {
@@ -382,6 +385,7 @@ const LockControlScreen: React.FC = () => {
         if (userId && !sameUser) throw new Error('Account changed while checking access');
         roleRef.current = resolvedRole;
         setRole(resolvedRole);
+        setAccessGate(response.data?.access_state === 'pending' ? 'pending' : 'active');
         if (!bleDeviceId) deviceBleIdRef.current = response.data?.ble_device_id || null;
       } catch (error) {
         const status = isAxiosError(error) ? error.response?.status : undefined;
@@ -407,6 +411,7 @@ const LockControlScreen: React.FC = () => {
                 roleRef.current = 'owner';
                 setRole('owner');
                 setOfflineOwner(true);
+                setAccessGate('active');
                 return;
               }
             } catch (cacheError) {
@@ -799,6 +804,16 @@ const LockControlScreen: React.FC = () => {
       guestKindRef.current = 'missing';
       return;
     }
+    if (accessGate !== 'active') {
+      guestCredentialRef.current = null;
+      guestKindRef.current = 'missing';
+      if (accessGate === 'pending') {
+        setGuestKind('missing');
+        setGuestChecked(true);
+        setGuestFailure('');
+      }
+      return;
+    }
     let active = true;
     let expiryTimer: ReturnType<typeof setTimeout> | null = null;
     setGuestChecked(false);
@@ -870,7 +885,7 @@ const LockControlScreen: React.FC = () => {
       guestCredentialRef.current = null;
       if (expiryTimer) clearTimeout(expiryTimer);
     };
-  }, [isFocused, role, deviceId, guestCredentialAttempt]);
+  }, [isFocused, role, deviceId, guestCredentialAttempt, accessGate]);
 
   useEffect(() => {
     if (!guestChecked || role !== 'guest' || guestKind === 'ready') return;
@@ -1381,8 +1396,9 @@ const LockControlScreen: React.FC = () => {
   const isOwner = role === 'owner' && roleRef.current === 'owner';
   const guestCanUnlock = role === 'guest' && guestKind === 'ready';
   const guestChecking = role === 'guest' && isConnected && (isTransitioning || guestProcess === 0x04);
-  const statusTitle = !isBleIdLoaded ? 'Checking access…' : role === 'guest' ? (isConnecting ? 'Connecting…' : guestChecking ? 'Unlocking…' : 'Guest access') : !isOwner ? 'Access unavailable' : isDisconnecting ? 'Disconnecting…' : isConnecting ? 'Connecting…' : !isConnected ? 'Disconnected' : isTransitioning ? operationAction === 'lock' ? 'Locking…' : 'Unlocking…' : !lockKnown ? 'Reading lock…' : isLocked ? 'Locked' : 'Unlocked';
-  const statusHint = role === 'guest'
+  const invitationPending = role === 'guest' && accessGate === 'pending';
+  const statusTitle = !isBleIdLoaded ? 'Checking access…' : invitationPending ? 'Invitation' : role === 'guest' ? (isConnecting ? 'Connecting…' : guestChecking ? 'Unlocking…' : 'Guest access') : !isOwner ? 'Access unavailable' : isDisconnecting ? 'Disconnecting…' : isConnecting ? 'Connecting…' : !isConnected ? 'Disconnected' : isTransitioning ? operationAction === 'lock' ? 'Locking…' : 'Unlocking…' : !lockKnown ? 'Reading lock…' : isLocked ? 'Locked' : 'Unlocked';
+  const statusHint = invitationPending ? 'Enter the 4-digit code from your email. Bluetooth stays off until the code is accepted.' : role === 'guest'
     ? guestStatusHint(guestKind, isConnected, guestProcess, guestFailure, guestChecked, guestChecking)
     : !isOwner ? 'Your access must be verified before Bluetooth controls are available.' : offlineOwner ? 'Offline owner access using previously verified access on this phone.' : !isConnected ? 'Tap the lock to connect via Bluetooth' : isTransitioning ? 'Keep your phone close while the lock moves' : !lockKnown ? 'Reading the lock state' : isLocked ? LockControlConstants.holdToUnlock : LockControlConstants.holdToLock;
   const pulseStyle = { transform: [{ scale: pulseAnim }] };
@@ -1497,6 +1513,9 @@ return ((<View style={styles.screen}>
               <Typography variant="h2" color={colors.surface} style={styles.statusTitle} numberOfLines={1}>{statusTitle}</Typography>
             </View>
             <Typography variant="caption" color="#C7D0DD" style={styles.statusHint}>{statusHint}</Typography>
+            {invitationPending && typeof deviceId === 'string' && <View style={styles.invitePanel}>
+              <GuestInviteCode deviceId={deviceId} onAccepted={() => { setAccessGate('active'); setGuestCredentialAttempt(value => value + 1); }} />
+            </View>}
             {(isOwner || guestCanUnlock) && <TouchableOpacity style={[styles.linkButton, connected ? styles.disconnectButton : styles.connectButton]} accessibilityRole="button"
               disabled={busy} onPress={connected ? disconnect : role === 'guest' ? () => { void connectGuest(); } : connect} activeOpacity={0.8}>
               <Ionicons name={connected ? 'close-circle-outline' : 'bluetooth'} size={18} color={connected ? colors.surface : colors.text} />
@@ -1644,6 +1663,7 @@ const styles = StyleSheet.create({
   statusRow: { flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: '100%' },
   statusTitle: { flexShrink: 1, fontWeight: '700' },
   statusHint: { marginTop: 4, textAlign: 'center' },
+  invitePanel: { alignSelf: 'stretch', marginTop: 16, padding: 16, borderRadius: 20, backgroundColor: colors.surface },
   linkButton: { marginTop: 16, minHeight: 44, paddingHorizontal: 22, borderRadius: 22, flexDirection: 'row', alignItems: 'center', gap: 8 },
   connectButton: { backgroundColor: colors.primary.base },
   disconnectButton: { backgroundColor: 'rgba(255,255,255,0.12)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.2)' },

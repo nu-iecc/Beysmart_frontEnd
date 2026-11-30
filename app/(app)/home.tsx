@@ -1,6 +1,7 @@
 import ComingSoon from '@/components/ComingSoon';
 import HomeDropdown from '@/components/HomeDropdown';
 import LockCard, { AddLockCard } from '@/components/LockCard';
+import PendingInviteLock from '@/components/PendingInviteLock';
 import LockLoader from '@/components/LockLoader';
 import ProfileSection from '@/components/ProfileSection';
 import { AppButton } from '@/design-system/Buttons/Buttons';
@@ -19,7 +20,7 @@ import { Spacing } from '@/design-system/Layout/spacing';
 import { BottomNavigation, TopNavigation } from '@/design-system/Navigation';
 import type { BottomNavigationItem, Home as DSHome, User as DSUser } from '@/design-system/Navigation/Types';
 import { Typography } from '@/design-system/typography/typography';
-import { deviceRole, getAccessibleDevices, getAllPages } from '@/services/locks';
+import { deviceAccessPending, deviceRole, getAccessibleDevices, getAllPages } from '@/services/locks';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
@@ -246,6 +247,8 @@ const HomeScreen: React.FC = () => {
     activeHomeId == null || deviceRole(device) === 'guest' ||
     String(device.home) === String(activeHomeId)
   ), [allDevices, activeHomeId])
+  const pendingInvites = useMemo(() => devices.filter(device => deviceAccessPending(device)), [devices])
+  const readyDevices = useMemo(() => devices.filter(device => !deviceAccessPending(device)), [devices])
   const homeDevices = useMemo(() => allDevices.filter(device =>
     activeHomeId != null && String(device.home) === String(activeHomeId) && deviceRole(device) !== 'guest'
   ), [allDevices, activeHomeId])
@@ -514,9 +517,19 @@ const HomeScreen: React.FC = () => {
   }, [rooms])
 
   // Render lock card
+  const acceptInvite = useCallback((device: any) => {
+    setAllDevices(list => list.map(item => String(item.id) === String(device.id) ? { ...item, role: 'guest', access_state: 'active' } : item))
+    handleLockPress({ ...device, role: 'guest', access_state: 'active' })
+  }, [handleLockPress])
+  const dismissInvite = useCallback((device: any) => {
+    setAllDevices(list => list.filter(item => String(item.id) !== String(device.id)))
+  }, [])
   const renderLockCard = useCallback((device: any) => (
     <LockCard key={device.id} name={device.name} location={getRoomName(device)} role={deviceRole(device)} connectionLabel={device.is_online === true ? 'Connected' : 'Not connected'} stateLabel={typeof device.is_locked === 'boolean' ? device.is_locked ? 'Locked' : 'Unlocked' : undefined} onPress={() => handleLockPress(device)} />
   ), [handleLockPress, getRoomName])
+  const renderPendingInvite = useCallback((device: any) => (
+    <PendingInviteLock key={device.id} deviceId={String(device.id)} name={device.name} location={getRoomName(device)} onAccepted={() => acceptInvite(device)} onUnavailable={() => dismissInvite(device)} />
+  ), [acceptInvite, dismissInvite, getRoomName])
 
   // Show loading state while fetching all critical data
   if (isLoadingData) {
@@ -538,7 +551,8 @@ const HomeScreen: React.FC = () => {
   </View>}
    {devices.length ? <>
     <Typography variant="h2" style={{ marginBottom: 8 }}>Your Locks</Typography>
-    {devices.map(renderLockCard)}
+    {pendingInvites.map(renderPendingInvite)}
+    {readyDevices.map(renderLockCard)}
     <AddLockCard onPress={() => router.push('/(devices)/AddDevice2')} />
   </> : (deviceError || homesError || roomsError || isLoadingHomes || isLoadingRooms || isLoadingDevices) ? null : activeTab === 'home' ? steps.map((step, index) => <StepRow key={step.id} step={step} onAction={onAction} showLine={index < steps.length - 1} />) : <>
     <Typography variant="h2">Your Locks</Typography><Typography variant="body" style={{ marginVertical: 16 }}>No locks yet. Added locks will appear here.</Typography><AddLockCard onPress={() => router.push('/(devices)/AddDevice2')} />

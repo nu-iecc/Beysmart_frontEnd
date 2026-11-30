@@ -17,6 +17,11 @@ export function deviceRole(device: RoleFields): 'owner' | 'guest' | undefined {
   return device.is_owner === true ? 'owner' : undefined;
 }
 
+/** A pending invitation is visible, but Bluetooth stays off until the logged-in user accepts the code. */
+export function deviceAccessPending(device: { access_state?: string | null }): boolean {
+  return device.access_state === 'pending';
+}
+
 /** apiClient returns the response unchanged, so follow DRF's next links ourselves. */
 export async function getAllPages<T>(endpoint: string, optionalMetadata = false): Promise<T[]> {
   const base = new URL(BASE_URL);
