@@ -120,6 +120,27 @@ export async function listGuestInvitations(deviceId: string, signal?: AbortSigna
   return Array.isArray(results) ? results : [];
 }
 
+export type ClaimGuestInvite =
+  | { ok: true }
+  | { ok: false; status: number; message: string };
+
+/** Accept a pending invitation on the account that is already logged in. Do not call verify-otp first. */
+export async function claimGuestInvite(deviceId: string, otp: string): Promise<ClaimGuestInvite> {
+  const response = await apiClient.post(devicePath(deviceId, 'claim-guest-invite/'), { otp }, {
+    validateStatus: (status) => (status >= 200 && status < 300) || status === 400 || status === 404,
+  });
+  if (response.status === 400) {
+    return { ok: false, status: 400, message: messageFrom(response.data, 'Invalid or expired OTP.') };
+  }
+  if (response.status === 404) {
+    return { ok: false, status: 404, message: messageFrom(response.data, 'No pending guest invitation for this lock.') };
+  }
+  if (response.status < 200 || response.status >= 300 || response.data?.credential_assigned !== true) {
+    return { ok: false, status: response.status, message: messageFrom(response.data, 'Unable to accept this invitation.') };
+  }
+  return { ok: true };
+}
+
 export async function revokeGuestInvitation(deviceId: string, invitationId: number | string): Promise<void> {
   const response = await apiClient.post(devicePath(deviceId, 'revoke-guest-invite/'), {
     invitation_id: invitationId,

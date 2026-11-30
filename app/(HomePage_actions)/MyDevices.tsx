@@ -1,6 +1,7 @@
 import LockCard from '@/components/LockCard';
 import PageHeader from '@/components/PageHeader';
-import { deviceRole, getAccessibleDevices, getAllPages } from '@/services/locks';
+import PendingInviteLock from '@/components/PendingInviteLock';
+import { deviceAccessPending, deviceRole, getAccessibleDevices, getAllPages } from '@/services/locks';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { router, useFocusEffect } from 'expo-router';
 import React, { useCallback, useEffect, useState } from 'react';
@@ -20,6 +21,7 @@ import { scale, scaleFont } from '../../utils/responsive';
 interface Device {
   role?: string | null;
   access_role?: string | null;
+  access_state?: string | null;
   is_owner?: boolean;
   id: number | string;
   name: string;
@@ -143,10 +145,18 @@ const MyDevices: React.FC = () => {
       filtered = filtered.filter(device => device.is_online !== true);
     }
 
-    return filtered;
+    return filtered.filter(device => !deviceAccessPending(device));
   };
 
   const filteredDevices = getFilteredDevices();
+  const pendingInvites = devices.filter(device => {
+    if (!deviceAccessPending(device)) return false;
+    if (!searchQuery.trim()) return true;
+    const query = searchQuery.toLowerCase();
+    const homeName = device.home_name || (device.home != null ? homes[device.home] : '') || '';
+    const roomName = device.room_name || (device.room != null ? rooms[device.room] : '') || '';
+    return device.name.toLowerCase().includes(query) || homeName.toLowerCase().includes(query) || roomName.toLowerCase().includes(query);
+  });
 
   // Handle back navigation
   const handleBack = () => {
@@ -184,9 +194,19 @@ const MyDevices: React.FC = () => {
   };
 
   // Render device card - IMPROVED LAYOUT with text ellipsis
-  const renderDeviceCard = (device: Device) => {
-    return (<View key={device.id} style={{ marginBottom: 12 }}><LockCard name={device.name} location={device.room_name || (device.room != null ? rooms[device.room] : '') || device.home_name || (device.home != null ? homes[device.home] : '') || 'Room'} role={deviceRole(device)} connectionLabel={getStatusBadge(device).text} onPress={() => handleControl(device)} /></View>);
+  const deviceLocation = (device: Device) => device.room_name || (device.room != null ? rooms[device.room] : '') || device.home_name || (device.home != null ? homes[device.home] : '') || 'Room';
+  const acceptInvite = (device: Device) => {
+    setDevices(list => list.map(item => String(item.id) === String(device.id) ? { ...item, role: 'guest', access_state: 'active' } : item));
+    handleControl({ ...device, role: 'guest', access_state: 'active' });
   };
+  const renderDeviceCard = (device: Device) => {
+    return (<View key={device.id} style={{ marginBottom: 12 }}><LockCard name={device.name} location={deviceLocation(device)} role={deviceRole(device)} connectionLabel={getStatusBadge(device).text} onPress={() => handleControl(device)} /></View>);
+  };
+  const renderPendingInvite = (device: Device) => (
+    <View key={device.id} style={{ marginBottom: 12 }}>
+      <PendingInviteLock deviceId={String(device.id)} name={device.name} location={deviceLocation(device)} onAccepted={() => acceptInvite(device)} onUnavailable={() => setDevices(list => list.filter(item => String(item.id) !== String(device.id)))} />
+    </View>
+  );
 
   // Render filter button
   const renderFilterButton = (filter: FilterType, label: string) => {
@@ -308,12 +328,13 @@ const MyDevices: React.FC = () => {
                   </Typography>
                   <View style={styles.countBadge}>
                     <Typography variant="caption" color={colors.secondaryText} style={styles.countText}>
-                      {filteredDevices.length}
+                      {filteredDevices.length + pendingInvites.length}
                     </Typography>
                   </View>
                 </View>
 
-                {filteredDevices.length === 0 && !deviceError ? (
+                {pendingInvites.map(renderPendingInvite)}
+                {filteredDevices.length === 0 && pendingInvites.length === 0 && !deviceError ? (
                   <View style={styles.noResultsContainer}>
                     <Typography variant="body" color={colors.secondaryText} style={styles.noResultsText}>
                       No devices found

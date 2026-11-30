@@ -14,6 +14,7 @@ interface OTPInputFieldProps {
   success?: boolean;
   autoFocus?: boolean;
   onComplete?: (value: string) => void;
+  statusText?: string;
 }
 
 const OTPInputField: React.FC<OTPInputFieldProps> = ({
@@ -25,6 +26,7 @@ const OTPInputField: React.FC<OTPInputFieldProps> = ({
   success = false,
   autoFocus = false,
   onComplete,
+  statusText,
 }) => {
   const inputRefs = useRef<any[]>([]);
 
@@ -135,7 +137,7 @@ const OTPInputField: React.FC<OTPInputFieldProps> = ({
           marginTop: Spacing.sm,
           textAlign: 'center',
         }}>
-          Please enter the complete verification code
+          {statusText || 'Please enter the complete verification code'}
         </Typography>
       )}
 
