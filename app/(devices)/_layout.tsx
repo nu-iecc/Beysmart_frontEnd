@@ -7,6 +7,7 @@ export default function DevicesGroupLayout() {
       <Stack.Screen name="AddDevice2" options={{ headerShown: false }} />
       <Stack.Screen name="AddDevice3" options={{ headerShown: false }} />
       <Stack.Screen name="AddDevice4" options={{ headerShown: false }} />
+      <Stack.Screen name="AddDeviceOnboard" options={{ headerShown: false }} />
       <Stack.Screen name="AddDevice6" options={{ headerShown: false }} />
       <Stack.Screen name="AddDevice7" options={{ headerShown: false }} />
       <Stack.Screen name="Adddevice8" options={{ headerShown: false }} />

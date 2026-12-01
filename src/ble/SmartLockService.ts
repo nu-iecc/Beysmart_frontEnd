@@ -5,10 +5,12 @@
  * Uses BluetoothManager for low-level BLE operations.
  */
 
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { FULL_UUIDS } from './bleConfig';
 import {
     connectToDevice,
     disconnectFromDevice,
+    getConnectedDevice,
     getDiscoveredDevices,
     isConnected,
     readCharacteristic,
@@ -32,7 +34,7 @@ import { ownerResetErrorText, ownerResetLog, OwnerResetUnknownError } from './sh
 import { guestLookupSettled } from '../guest/schedule';
 import { loadGuestCursor, saveGuestCursor } from '../guest/store';
 import { shieldSession, ShieldStatus } from './shield/session';
-import { clearOwnerLocalRecords, loadDeviceBinding, loadOwnerResetConfirmed, loadStrictDeviceBinding, markOwnerResetConfirmed, markOwnerResetLocalCleared, markOwnerResetUnclaimed, rememberPendingLock, resolveExpectedLock, saveDeviceBinding, updateBoundPeripheral } from './shield/store';
+import { clearOwnerLocalRecords, loadDeviceBinding, loadOwner, loadOwnerResetConfirmed, loadStrictDeviceBinding, markOwnerResetConfirmed, markOwnerResetLocalCleared, markOwnerResetUnclaimed, rememberPendingLock, resolveExpectedLock, saveDeviceBinding, updateBoundPeripheral } from './shield/store';
 import { SHIELD_OP } from './shield/uuids';
 import {
     BleDevice,
@@ -318,7 +320,60 @@ class SmartLockService {
   }
 
   /**
-   * Claim or authenticate the connected lock with the test K_setup.
+   * Find the Shield peripheral whose ProtocolInfo lock id matches the QR,
+   * then claim it with the scanned setup credential or resume an owner session.
+   */
+  public async onboardScannedLock(
+    lockIdHex: string,
+    onProgress?: (stage: 'discover' | 'verify' | 'claim' | 'confirm') => void
+  ): Promise<void> {
+    onProgress?.('discover');
+    const ids = await this.scanShieldPeripherals(12000);
+    if (ids.length === 0) {
+      throw new Error('No Shield lock was found nearby. Stay close to the lock and try again.');
+    }
+    let mismatch = false;
+    for (const peripheralId of ids) {
+      onProgress?.('verify');
+      const outcome = await this.claimCandidate(peripheralId, lockIdHex, onProgress);
+      if (outcome === 'ready') return;
+      if (outcome === 'identity_mismatch') mismatch = true;
+    }
+    if (mismatch) {
+      throw new Error('Nearby locks did not match the scanned QR code.');
+    }
+    throw new Error('This lock could not be claimed. Check that it is unclaimed and try the QR code again.');
+  }
+
+  private async claimCandidate(
+    peripheralId: string,
+    expectedLockIdHex: string,
+    onProgress?: (stage: 'discover' | 'verify' | 'claim' | 'confirm') => void
+  ): Promise<'ready' | ProbeOutcome> {
+    this.ignoreDisconnects = false;
+    try {
+      await connectToDevice(peripheralId, 10000);
+      const existing = await loadOwner(hexToBytes(expectedLockIdHex));
+      onProgress?.(existing?.ackDone ? 'confirm' : 'claim');
+      await this.prepareShieldSession({ expectedLockIdHex, allowClaim: true });
+      await this.notePairedLock();
+      const connected = getConnectedDevice();
+      if (connected?.id) {
+        await AsyncStorage.setItem('bleDeviceId', connected.id);
+        if (connected.name) await AsyncStorage.setItem('bleDeviceName', connected.name);
+      }
+      return 'ready';
+    } catch (error) {
+      await this.abandonCandidate();
+      if (error instanceof ShieldIdentityError) return error.kind;
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not unclaimed') || message.includes('already')) return 'auth_failed';
+      return 'unavailable';
+    }
+  }
+
+  /**
+   * Claim or authenticate the connected lock with the scanned setup credential.
    * Call this after a low-level connect during device setup.
    */
   public async prepareShieldSession(options?: {
@@ -512,13 +567,23 @@ class SmartLockService {
     return cursor.pending && cursor.counter > 0n;
   }
 
-  public async guestUnlock(input: {
+  public async guestPendingAction(guestIdHex: string): Promise<'lock' | 'unlock' | null> {
+    const cursor = await loadGuestCursor(guestIdHex);
+    if (!cursor.pending) return null;
+    return cursor.opcode === SHIELD_OP.LOCK ? 'lock' : 'unlock';
+  }
+
+  public async guestCommand(input: {
     lockIdHex: string;
     guestIdHex: string;
     guestKey: Uint8Array;
     keyVersion: number;
+    action: 'lock' | 'unlock';
   }): Promise<number | null> {
     const cursor = await loadGuestCursor(input.guestIdHex);
+    const opcode = cursor.pending
+      ? (cursor.opcode === SHIELD_OP.LOCK ? SHIELD_OP.LOCK : SHIELD_OP.UNLOCK_NO_LATCH)
+      : (input.action === 'lock' ? SHIELD_OP.LOCK : SHIELD_OP.UNLOCK_NO_LATCH);
     const counter = cursor.pending ? cursor.counter : cursor.counter + 1n;
     const identity = {
       lockId: hexToBytes(input.lockIdHex),
@@ -528,11 +593,11 @@ class SmartLockService {
       counter,
     };
     if (!cursor.pending) {
-      const executed = await shieldSession.guestRound({ ...identity, receiptMode: 0x00 });
+      const executed = await shieldSession.guestRound({ ...identity, receiptMode: 0x00, opcode });
       if (executed.result !== 0x00) {
-        throw new Error('The lock did not accept the unlock.');
+        throw new Error(opcode === SHIELD_OP.LOCK ? 'The lock did not accept the lock command.' : 'The lock did not accept the unlock.');
       }
-      await saveGuestCursor(input.guestIdHex, counter, true);
+      await saveGuestCursor(input.guestIdHex, counter, true, opcode);
       await waitForGuestLookup(800);
     }
     let lastProcess: number | null = 0x04;
@@ -543,10 +608,10 @@ class SmartLockService {
       }
       if (attempt > 0) await waitForGuestLookup(800);
       try {
-        const looked = await shieldSession.guestRound({ ...identity, receiptMode: 0x01 });
+        const looked = await shieldSession.guestRound({ ...identity, receiptMode: 0x01, opcode });
         lastProcess = looked.process ?? 0x04;
         if (guestLookupSettled(looked.process)) {
-          await saveGuestCursor(input.guestIdHex, counter, false);
+          await saveGuestCursor(input.guestIdHex, counter, false, opcode);
           return looked.process;
         }
         console.log(`👤 Guest access: lookup counter ${counter.toString()} is still in progress.`);

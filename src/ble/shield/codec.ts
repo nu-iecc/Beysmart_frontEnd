@@ -40,6 +40,8 @@ export function buildGuestAuthStart(input: {
   nonceApp: Uint8Array;
   counter: bigint;
   receiptMode: number;
+  /** Low byte of the physical opcode. 0x02 keeps the existing unlock command. */
+  action?: number;
 }): Uint8Array {
   return concat(
     new Uint8Array([0x02, 0x01, 0x01]),
@@ -47,7 +49,7 @@ export function buildGuestAuthStart(input: {
     input.guestId,
     writeU32(input.keyVersion),
     input.nonceApp,
-    new Uint8Array([0x01, 0x02]),
+    new Uint8Array([0x01, input.action ?? 0x02]),
     writeU64(input.counter),
     new Uint8Array([input.receiptMode])
   );

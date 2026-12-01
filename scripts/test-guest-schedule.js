@@ -267,6 +267,17 @@ test('a guest phone can unlock only inside a provisioned window that has a local
   assert.equal(schedule.parseGuestResult(new Uint8Array([0x01])).process, null);
   const screen = fs.readFileSync(path.resolve(__dirname, '../app/(Lock/Unlock)/LockControlScreen.tsx'), 'utf8');
   assert.equal(screen.includes('Guest Bluetooth access is not yet available.'), false);
-  assert.equal(screen.includes('guestUnlock'), true);
+  assert.equal(screen.includes('guestCommand'), true);
+  assert.equal(screen.includes("action: 'lock' | 'unlock' = isLockedRef.current === false ? 'lock' : 'unlock'"), true);
+  const locking = codec.buildGuestAuthStart({
+    lockId: new Uint8Array(16).fill(1),
+    guestId: new Uint8Array(16).fill(2),
+    keyVersion: 1,
+    nonceApp: new Uint8Array(16).fill(3),
+    counter: 1n,
+    receiptMode: 0x00,
+    action: 0x01,
+  });
+  assert.equal(locking[56], 0x01);
   assert.equal(screen.includes('Hold to unlock until the owner confirms it.'), false);
 });

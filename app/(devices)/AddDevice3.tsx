@@ -51,7 +51,7 @@ const AddDevice3: React.FC = () => {
     setSelectedModel(modelId);
     // Navigate to next step or device setup
     console.log('Selected model:', modelId);
-    router.push('/(devices)/AddDevice4');
+    router.push('/(devices)/AddDeviceOnboard');
   };
 
   const handleInstallationGuide = () => {

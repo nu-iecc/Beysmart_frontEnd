@@ -111,12 +111,12 @@ function registeredLockMessage(error: unknown): string {
   return 'Could not find the registered lock. Make sure it is powered on and nearby.';
 }
 
-function guestStatusHint(kind: GuestPhoneKind, connected: boolean, process: number | null, failure: string, checked: boolean, checking: boolean): string {
+function guestStatusHint(kind: GuestPhoneKind, connected: boolean, process: number | null, failure: string, checked: boolean, checking: boolean, action: 'lock' | 'unlock'): string {
   if (!checked) return 'Checking guest access…';
-  if (connected && (checking || process === 0x04)) return 'The lock is still unlocking.';
+  if (connected && (checking || process === 0x04)) return guestProcessLabel(0x04, action);
   if (failure) return failure;
-  if (process !== null && process !== 0x04) return guestProcessLabel(process);
-  if (kind === 'ready') return connected ? 'Hold to unlock.' : 'Tap the lock to connect via Bluetooth.';
+  if (process !== null && process !== 0x04) return guestProcessLabel(process, action);
+  if (kind === 'ready') return connected ? (action === 'lock' ? 'Hold to lock.' : 'Hold to unlock.') : 'Tap the lock to connect via Bluetooth.';
   if (kind === 'pending' || kind === 'confirmed') return 'The owner revoked this access. This phone will not connect or unlock.';
   if (kind === 'scheduled') return 'Your access has not started yet.';
   if (kind === 'expired') return 'This access window has ended.';
@@ -694,25 +694,31 @@ const LockControlScreen: React.FC = () => {
         const credential = guestCredentialRef.current;
         if (!credential || !await smartLockService.guestFollowupPending(credential.guestIdHex)) return;
         if (!active || generation !== guestFollowGenerationRef.current || !focusedRef.current || !smartLockService.isConnected()) return;
-        setOperationAction('unlock');
+        const pendingAction = await smartLockService.guestPendingAction(credential.guestIdHex) ?? 'unlock';
+        setOperationAction(pendingAction);
         setIsTransitioning(true);
         setGuestFailure('');
         let process: number | null = 0x04;
         while (active && process === 0x04 && focusedRef.current && smartLockService.isConnected()) {
           const current = guestCredentialRef.current;
           if (!current || !await smartLockService.guestFollowupPending(current.guestIdHex)) break;
-          process = await smartLockService.guestUnlock({
+          process = await smartLockService.guestCommand({
             lockIdHex: current.lockIdHex,
             guestIdHex: current.guestIdHex,
             guestKey: current.key,
             keyVersion: current.keyVersion,
+            action: pendingAction,
           });
           if (!active || !isMountedGlobal.current) return;
           setGuestFailure('');
           setGuestProcess(process);
           if (process === 0x02) {
-            setIsLocked(false);
-            isLockedRef.current = false;
+            const locked = pendingAction === 'lock';
+            setIsLocked(locked);
+            isLockedRef.current = locked;
+            void logLockActivity(pendingAction, 'bluetooth');
+          } else if (process === 0x03) {
+            void logLockActivity('log_failed_attempt', 'bluetooth', `Guest ${pendingAction} failed - device reported failure`);
           }
         }
       } catch (error) {
@@ -728,7 +734,7 @@ const LockControlScreen: React.FC = () => {
     };
     void follow();
     return () => { active = false; };
-  }, [isFocused, role, isConnected, guestKind]);
+  }, [isFocused, role, isConnected, guestKind, logLockActivity]);
 
   useLayoutEffect(() => {
     if (!isFocused) return;
@@ -1077,13 +1083,14 @@ const LockControlScreen: React.FC = () => {
     setIsHolding(false);
     if (roleRef.current === 'guest') {
       const credential = guestCredentialRef.current;
-      setOperationAction('unlock');
+      const action: 'lock' | 'unlock' = isLockedRef.current === false ? 'lock' : 'unlock';
+      setOperationAction(action);
       setIsTransitioning(true);
       progressAnim.setValue(0);
       Animated.spring(scaleAnim, { toValue: 1, tension: 50, friction: 3, useNativeDriver: true }).start();
       setGuestFailure('');
       setGuestProcess(null);
-      if (!credential || !verifiedConnectionRef.current || guestFollowRef.current || Date.now() >= credential.endsAt) {
+      if (!credential || isLockedRef.current === null || !verifiedConnectionRef.current || guestFollowRef.current || Date.now() >= credential.endsAt) {
         if (credential && Date.now() >= credential.endsAt) {
           guestCredentialRef.current = null;
           guestKindRef.current = 'expired';
@@ -1096,34 +1103,40 @@ const LockControlScreen: React.FC = () => {
       guestFollowGenerationRef.current = generation;
       guestFollowRef.current = true;
       try {
-        let process = await smartLockService.guestUnlock({
+        let process = await smartLockService.guestCommand({
           lockIdHex: credential.lockIdHex,
           guestIdHex: credential.guestIdHex,
           guestKey: credential.key,
           keyVersion: credential.keyVersion,
+          action,
         });
         while (process === 0x04 && isMountedGlobal.current && focusedRef.current && smartLockService.isConnected()) {
           const current = guestCredentialRef.current;
           if (!current || Date.now() >= current.endsAt || !await smartLockService.guestFollowupPending(current.guestIdHex)) break;
           setGuestProcess(0x04);
-          process = await smartLockService.guestUnlock({
+          process = await smartLockService.guestCommand({
             lockIdHex: current.lockIdHex,
             guestIdHex: current.guestIdHex,
             guestKey: current.key,
             keyVersion: current.keyVersion,
+            action,
           });
         }
         if (isMountedGlobal.current) {
           setGuestFailure('');
           setGuestProcess(process);
           if (process === 0x02) {
-            setIsLocked(false);
-            isLockedRef.current = false;
+            const locked = action === 'lock';
+            setIsLocked(locked);
+            isLockedRef.current = locked;
+            void logLockActivity(action, 'bluetooth');
+          } else if (process === 0x03) {
+            void logLockActivity('log_failed_attempt', 'bluetooth', `Guest ${action} failed - device reported failure`);
           }
         }
       } catch (error) {
-        const message = error instanceof Error ? error.message : 'Unlock did not finish.';
-        console.log(`👤 Guest access: unlock stopped. ${message}`);
+        const message = error instanceof Error ? error.message : 'The command did not finish.';
+        console.log(`👤 Guest access: ${action} stopped. ${message}`);
         if (isMountedGlobal.current) {
           setGuestProcess(null);
           setGuestFailure(message);
@@ -1178,13 +1191,13 @@ const LockControlScreen: React.FC = () => {
       commandInFlightRef.current = false;
       if (stopTransitionRef.current && isMountedGlobal.current) setIsTransitioning(false);
     }
-  }, [progressAnim, scaleAnim, applyAttempt]);
+  }, [progressAnim, scaleAnim, applyAttempt, logLockActivity]);
 
   // Handle press in (start holding)
   const handlePressIn = useCallback(() => {
     const guestReady = roleRef.current === 'guest' && !!guestCredentialRef.current;
     if (guestReady) {
-      if (guestFollowRef.current || commandInFlightRef.current || isTransitioning || !isConnected || guestProcess === 0x04) return;
+      if (guestFollowRef.current || commandInFlightRef.current || isTransitioning || !isConnected || guestProcess === 0x04 || isLocked === null) return;
     } else if (roleRef.current !== 'owner' || commandInFlightRef.current || isTransitioning || !isConnected || isLoadingState || isLocked === null) return;
     setIsHolding(true);
     Animated.timing(progressAnim, {
@@ -1399,7 +1412,7 @@ const LockControlScreen: React.FC = () => {
   const invitationPending = role === 'guest' && accessGate === 'pending';
   const statusTitle = !isBleIdLoaded ? 'Checking access…' : invitationPending ? 'Invitation' : role === 'guest' ? (isConnecting ? 'Connecting…' : guestChecking ? 'Unlocking…' : 'Guest access') : !isOwner ? 'Access unavailable' : isDisconnecting ? 'Disconnecting…' : isConnecting ? 'Connecting…' : !isConnected ? 'Disconnected' : isTransitioning ? operationAction === 'lock' ? 'Locking…' : 'Unlocking…' : !lockKnown ? 'Reading lock…' : isLocked ? 'Locked' : 'Unlocked';
   const statusHint = invitationPending ? 'Enter the 4-digit code from your email. Bluetooth stays off until the code is accepted.' : role === 'guest'
-    ? guestStatusHint(guestKind, isConnected, guestProcess, guestFailure, guestChecked, guestChecking)
+    ? guestStatusHint(guestKind, isConnected, guestProcess, guestFailure, guestChecked, guestChecking, isLocked === false ? 'lock' : 'unlock')
     : !isOwner ? 'Your access must be verified before Bluetooth controls are available.' : offlineOwner ? 'Offline owner access using previously verified access on this phone.' : !isConnected ? 'Tap the lock to connect via Bluetooth' : isTransitioning ? 'Keep your phone close while the lock moves' : !lockKnown ? 'Reading the lock state' : isLocked ? LockControlConstants.holdToUnlock : LockControlConstants.holdToLock;
   const pulseStyle = { transform: [{ scale: pulseAnim }] };
   const onHeroPress = () => {

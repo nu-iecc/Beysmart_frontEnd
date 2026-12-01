@@ -107,12 +107,16 @@ export function guestLookupSettled(process: number | null): boolean {
   return process === 0x02 || process === 0x03 || process === 0xff;
 }
 
-export function guestProcessLabel(process: number | null): string {
-  if (process === 0x02) return 'The lock finished unlocking.';
-  if (process === 0x03) return 'The lock reported that unlock failed.';
-  if (process === 0x04) return 'The lock is still unlocking.';
-  if (process === 0xff) return 'The unlock outcome is unknown. Check the door before trying again.';
-  return 'The lock did not confirm that the door unlocked.';
+export function guestProcessLabel(process: number | null, action: 'lock' | 'unlock' = 'unlock'): string {
+  const verb = action === 'lock' ? 'locking' : 'unlocking';
+  const done = action === 'lock' ? 'locked' : 'unlocked';
+  if (process === 0x02) return action === 'lock' ? 'The lock finished locking.' : 'The lock finished unlocking.';
+  if (process === 0x03) return `The lock reported that ${verb} failed.`;
+  if (process === 0x04) return `The lock is still ${verb}.`;
+  if (process === 0xff) return `The ${done} outcome is unknown. Check the door before trying again.`;
+  return action === 'lock'
+    ? 'The lock did not confirm that the door locked.'
+    : 'The lock did not confirm that the door unlocked.';
 }
 
 export function guestAccessLabel(state: GuestAccessState): string {

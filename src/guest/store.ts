@@ -70,31 +70,34 @@ export async function loadGuestKey(guestIdHex: string): Promise<Uint8Array | nul
   return hexToBytes(hex);
 }
 
-export async function loadGuestCursor(guestIdHex: string): Promise<{ counter: bigint; pending: boolean }> {
+export async function loadGuestCursor(guestIdHex: string): Promise<{ counter: bigint; pending: boolean; opcode: number | null }> {
   const raw = await AsyncStorage.getItem(CURSOR_KEY);
-  if (!raw) return { counter: 0n, pending: false };
+  if (!raw) return { counter: 0n, pending: false, opcode: null };
   try {
-    const parsed = JSON.parse(raw) as Record<string, { counter?: string; pending?: boolean }>;
+    const parsed = JSON.parse(raw) as Record<string, { counter?: string; pending?: boolean; opcode?: number }>;
     const saved = parsed?.[normalize(guestIdHex)];
-    if (!saved || typeof saved.counter !== 'string' || !/^\d+$/.test(saved.counter)) return { counter: 0n, pending: false };
-    return { counter: BigInt(saved.counter), pending: saved.pending === true };
+    if (!saved || typeof saved.counter !== 'string' || !/^\d+$/.test(saved.counter)) return { counter: 0n, pending: false, opcode: null };
+    const opcode = saved.opcode === 0x0001 || saved.opcode === 0x0002 ? saved.opcode : null;
+    return { counter: BigInt(saved.counter), pending: saved.pending === true, opcode };
   } catch {
-    return { counter: 0n, pending: false };
+    return { counter: 0n, pending: false, opcode: null };
   }
 }
 
-export async function saveGuestCursor(guestIdHex: string, counter: bigint, pending: boolean): Promise<void> {
+export async function saveGuestCursor(guestIdHex: string, counter: bigint, pending: boolean, opcode?: number): Promise<void> {
   const raw = await AsyncStorage.getItem(CURSOR_KEY);
-  let parsed: Record<string, { counter: string; pending: boolean }> = {};
+  let parsed: Record<string, { counter: string; pending: boolean; opcode?: number }> = {};
   if (raw) {
     try {
-      const value = JSON.parse(raw) as Record<string, { counter: string; pending: boolean }>;
+      const value = JSON.parse(raw) as Record<string, { counter: string; pending: boolean; opcode?: number }>;
       if (value && typeof value === 'object') parsed = value;
     } catch {
       parsed = {};
     }
   }
-  parsed[normalize(guestIdHex)] = { counter: counter.toString(), pending };
+  const next: { counter: string; pending: boolean; opcode?: number } = { counter: counter.toString(), pending };
+  if (opcode === 0x0001 || opcode === 0x0002) next.opcode = opcode;
+  parsed[normalize(guestIdHex)] = next;
   await AsyncStorage.setItem(CURSOR_KEY, JSON.stringify(parsed));
 }
 

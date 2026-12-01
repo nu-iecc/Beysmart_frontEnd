@@ -32,8 +32,8 @@ import { randomBytes } from './random';
 import { sameLock } from './reconnect';
 import { parseGuestResult } from '../../guest/schedule';
 import { claimAllowedAfterReset, ownerResetErrorText, ownerResetFrameReady, ownerResetLog, ownerResetOutcome, OwnerResetUnknownError, ownershipEpochFromAuthChallenge } from './ownerReset';
+import { clearSetupCredential, readSetupCredential } from './setupCredential';
 import { clearExpectUnclaimed, expectsUnclaimed, loadOwner, saveOwner, StoredOwner } from './store';
-import { readTestKSetup } from './testConfig';
 import {
     SHIELD_AUTH_RX_UUID,
     SHIELD_AUTH_TX_UUID,
@@ -271,7 +271,7 @@ class ShieldSession {
   }
 
   /**
-   * One guest challenge-response. receiptMode 0 executes unlock. receiptMode 1 only looks up completion.
+   * One guest challenge-response. receiptMode 0 executes lock or unlock. receiptMode 1 only looks up completion.
    * An accepted execute stays in progress until a later lookup says otherwise.
    */
   public async guestRound(input: {
@@ -281,6 +281,7 @@ class ShieldSession {
     keyVersion: number;
     counter: bigint;
     receiptMode: number;
+    opcode?: number;
   }): Promise<{ result: number; process: number | null; counter: bigint | null }> {
     return this.enqueue(async () => {
       await this.requestMtu();
@@ -290,7 +291,8 @@ class ShieldSession {
         throw new Error('This lock is not the invited device.');
       }
       const nonceApp = await randomBytes(16);
-      console.log(`👤 Guest access: auth receipt ${input.receiptMode === 0x01 ? 'lookup' : 'unlock'} counter ${input.counter.toString()}.`);
+      const opcode = input.opcode === SHIELD_OP.LOCK ? SHIELD_OP.LOCK : SHIELD_OP.UNLOCK_NO_LATCH;
+      console.log(`👤 Guest access: auth receipt ${input.receiptMode === 0x01 ? 'lookup' : opcode === SHIELD_OP.LOCK ? 'lock' : 'unlock'} counter ${input.counter.toString()}.`);
       await writeCharacteristic(
         SHIELD_SERVICE_UUID,
         SHIELD_AUTH_RX_UUID,
@@ -301,6 +303,7 @@ class ShieldSession {
           nonceApp,
           counter: input.counter,
           receiptMode: input.receiptMode,
+          action: opcode & 0xff,
         })
       );
       const challenge = await this.queues.auth.wait(45000);
@@ -309,7 +312,7 @@ class ShieldSession {
         throw new Error(`Guest auth challenge was ${challenge.length} bytes.`);
       }
       const transcript = challenge.slice(2, 120);
-      this.assertGuestTranscript(transcript, { ...input, nonceApp });
+      this.assertGuestTranscript(transcript, { ...input, nonceApp, action: opcode & 0xff });
       const keys = verifyLockProof(input.guestKey, transcript, challenge.slice(120, 152));
       const contextId = transcript.slice(71, 87);
       await writeCharacteristic(SHIELD_SERVICE_UUID, SHIELD_AUTH_RX_UUID, buildAppProof(contextId, keys.appProof));
@@ -323,11 +326,11 @@ class ShieldSession {
         contextId,
         sequence: 0,
         reference: SENTINEL_REF,
-        opcode: SHIELD_OP.UNLOCK_NO_LATCH,
+        opcode,
       });
       const parsed = parseGuestResult(opened.plaintext);
-      if (parsed.result === 0x00 && (parsed.counter !== input.counter || readU16(opened.plaintext, 9) !== SHIELD_OP.UNLOCK_NO_LATCH)) {
-        throw new Error('Guest result did not match this unlock.');
+      if (parsed.result === 0x00 && (parsed.counter !== input.counter || readU16(opened.plaintext, 9) !== opcode)) {
+        throw new Error('Guest result did not match this command.');
       }
       console.log(`👤 Guest access: result 0x${parsed.result.toString(16)} process ${parsed.process === null ? 'none' : `0x${parsed.process.toString(16)}`}.`);
       return parsed;
@@ -521,7 +524,10 @@ class ShieldSession {
       ownerResetLog(`claim stopped for lock ${lockIdHex}. The unclaimed flag could not be read (${ownerResetErrorText(error)}). Proof was not sent.`);
       throw error;
     }
-    const kSetup = readTestKSetup();
+    const kSetup = await readSetupCredential(lockIdHex);
+    if (!kSetup) {
+      throw new Error('Scan this lock’s QR code before claiming it.');
+    }
     const nonceApp = await randomBytes(16);
     console.log('🪪 Claim start');
     await writeCharacteristic(SHIELD_SERVICE_UUID, SHIELD_BOOTSTRAP_RX_UUID, buildClaimStart(lockId, nonceApp));
@@ -591,6 +597,7 @@ class ShieldSession {
       ackDone: false,
     };
     await saveOwner(owner);
+    await clearSetupCredential(lockIdHex);
     if (expectUnclaimed) {
       try {
         await clearExpectUnclaimed(lockIdHex);
@@ -1008,6 +1015,7 @@ class ShieldSession {
       nonceApp: Uint8Array;
       counter: bigint;
       receiptMode: number;
+      action: number;
     }
   ): void {
     if (
@@ -1016,7 +1024,7 @@ class ShieldSession {
       transcript[1] !== 0x01 ||
       transcript[2] !== 0x01 ||
       transcript[87] !== 0x01 ||
-      transcript[88] !== 0x02 ||
+      transcript[88] !== expected.action ||
       transcript[101] !== expected.receiptMode ||
       readU32(transcript, 35) !== expected.keyVersion ||
       readBig(transcript, 89) !== expected.counter ||
