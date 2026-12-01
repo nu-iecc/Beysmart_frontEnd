@@ -911,11 +911,7 @@ class SmartLockService {
    * Configure unlatch mode
    */
   public async configureUnlatchMode(enabled: boolean): Promise<void> {
-    await writeCharacteristic(
-      FULL_UUIDS.CONFIGURATION_SERVICE,
-      FULL_UUIDS.UNLATCH_CONFIGURATION,
-      new Uint8Array([enabled ? 1 : 0])
-    );
+    await shieldSession.setLatchEnabled(enabled);
   }
 
   /**

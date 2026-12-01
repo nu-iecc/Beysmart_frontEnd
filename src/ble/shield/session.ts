@@ -209,6 +209,17 @@ class ShieldSession {
     });
   }
 
+  /** Owner/Member opcode 0x0021. Plaintext is one byte, 0x00 or 0x01. Success is a one-byte 0x00 result. */
+  public async setLatchEnabled(enabled: boolean): Promise<void> {
+    await this.enqueue(async () => {
+      await this.ensureOwnerSession();
+      const plain = await this.sendCommand(SHIELD_OP.SET_LATCH_ENABLED, new Uint8Array([enabled ? 0x01 : 0x00]));
+      if (plain.length !== 1 || plain[0] !== 0x00) {
+        throw new Error(`Latch configuration failed (result 0x${(plain[0] ?? 0xff).toString(16)}).`);
+      }
+    });
+  }
+
   public async calibrationStart(): Promise<void> {
     await this.enqueue(async () => {
       await this.ensureOwnerSession();
