@@ -1090,7 +1090,7 @@ const LockControlScreen: React.FC = () => {
       Animated.spring(scaleAnim, { toValue: 1, tension: 50, friction: 3, useNativeDriver: true }).start();
       setGuestFailure('');
       setGuestProcess(null);
-      if (!credential || isLockedRef.current === null || !verifiedConnectionRef.current || guestFollowRef.current || Date.now() >= credential.endsAt) {
+      if (!credential || !verifiedConnectionRef.current || guestFollowRef.current || Date.now() >= credential.endsAt) {
         if (credential && Date.now() >= credential.endsAt) {
           guestCredentialRef.current = null;
           guestKindRef.current = 'expired';
@@ -1197,7 +1197,7 @@ const LockControlScreen: React.FC = () => {
   const handlePressIn = useCallback(() => {
     const guestReady = roleRef.current === 'guest' && !!guestCredentialRef.current;
     if (guestReady) {
-      if (guestFollowRef.current || commandInFlightRef.current || isTransitioning || !isConnected || guestProcess === 0x04 || isLocked === null) return;
+      if (guestFollowRef.current || commandInFlightRef.current || isTransitioning || !isConnected || guestProcess === 0x04) return;
     } else if (roleRef.current !== 'owner' || commandInFlightRef.current || isTransitioning || !isConnected || isLoadingState || isLocked === null) return;
     setIsHolding(true);
     Animated.timing(progressAnim, {
@@ -1410,7 +1410,8 @@ const LockControlScreen: React.FC = () => {
   const guestCanUnlock = role === 'guest' && guestKind === 'ready';
   const guestChecking = role === 'guest' && isConnected && (isTransitioning || guestProcess === 0x04);
   const invitationPending = role === 'guest' && accessGate === 'pending';
-  const statusTitle = !isBleIdLoaded ? 'Checking access…' : invitationPending ? 'Invitation' : role === 'guest' ? (isConnecting ? 'Connecting…' : guestChecking ? 'Unlocking…' : 'Guest access') : !isOwner ? 'Access unavailable' : isDisconnecting ? 'Disconnecting…' : isConnecting ? 'Connecting…' : !isConnected ? 'Disconnected' : isTransitioning ? operationAction === 'lock' ? 'Locking…' : 'Unlocking…' : !lockKnown ? 'Reading lock…' : isLocked ? 'Locked' : 'Unlocked';
+  const guestTitle = isConnecting ? 'Connecting…' : guestChecking ? (operationAction === 'lock' ? 'Locking…' : 'Unlocking…') : !isConnected ? 'Guest access' : isLocked === true ? 'Locked' : isLocked === false ? 'Unlocked' : 'Guest access';
+  const statusTitle = !isBleIdLoaded ? 'Checking access…' : invitationPending ? 'Invitation' : role === 'guest' ? guestTitle : !isOwner ? 'Access unavailable' : isDisconnecting ? 'Disconnecting…' : isConnecting ? 'Connecting…' : !isConnected ? 'Disconnected' : isTransitioning ? operationAction === 'lock' ? 'Locking…' : 'Unlocking…' : !lockKnown ? 'Reading lock…' : isLocked ? 'Locked' : 'Unlocked';
   const statusHint = invitationPending ? 'Enter the 4-digit code from your email. Bluetooth stays off until the code is accepted.' : role === 'guest'
     ? guestStatusHint(guestKind, isConnected, guestProcess, guestFailure, guestChecked, guestChecking, isLocked === false ? 'lock' : 'unlock')
     : !isOwner ? 'Your access must be verified before Bluetooth controls are available.' : offlineOwner ? 'Offline owner access using previously verified access on this phone.' : !isConnected ? 'Tap the lock to connect via Bluetooth' : isTransitioning ? 'Keep your phone close while the lock moves' : !lockKnown ? 'Reading the lock state' : isLocked ? LockControlConstants.holdToUnlock : LockControlConstants.holdToLock;
@@ -1451,7 +1452,8 @@ const LockControlScreen: React.FC = () => {
     }
   };
   const connect = handleReconnect;
-  const battery = isConnected ? batteryLevel : null;
+  const battery = isConnected && role !== 'guest' ? batteryLevel : null;
+  const doorLabel = !connected || role === 'guest' ? '?' : isDoorClosed ? 'Closed' : 'Open';
   const error = '';
   const openPage = (page: string) => {
     if (page.endsWith('lock-settings')) handleSettings();
@@ -1541,7 +1543,7 @@ return ((<View style={styles.screen}>
             {[
               { icon: 'battery-half' as const, label: 'Battery', value: battery === null ? '--' : `${battery}%` },
               { icon: 'bluetooth' as const, label: 'Bluetooth', value: connected ? 'On' : 'Off' },
-              { icon: 'home-outline' as const, label: 'Door', value: !connected ? '?' : isDoorClosed ? 'Closed' : 'Open' },
+              { icon: 'home-outline' as const, label: 'Door', value: doorLabel },
             ].map(stat => <View key={stat.label} style={styles.stat}>
               <Ionicons name={stat.icon} size={16} color={colors.primary.base} />
               <Typography variant="body" color={colors.surface} style={styles.statValue}>{stat.value}</Typography>
